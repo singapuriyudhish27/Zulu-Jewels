@@ -4,7 +4,7 @@
  */
 
 export function getOrderDeliveredTemplate({ order, customer, user, items, transaction }) {
-    const orderId = String(order._id).slice(-8).toUpperCase();
+    const orderId = String(order.id || order._id).slice(-8).toUpperCase();
     const orderDate = new Date(order.order_date || order.created_at).toLocaleDateString('en-IN', {
         year: 'numeric', month: 'long', day: 'numeric'
     });
@@ -35,7 +35,7 @@ export function getOrderDeliveredTemplate({ order, customer, user, items, transa
     }).join('');
 
     const subject = `Your Zulu Jewels Order #${orderId} Has Been Delivered`;
-    const confirmationUrl = `${process.env.BASE_URL || 'http://localhost:3000'}/Pages/delivery-confirmation/${order._id}`;
+    const confirmationUrl = `${process.env.BASE_URL || 'http://localhost:3000'}/Pages/delivery-confirmation/${order.id || order._id}`;
 
     const html = `
 <!DOCTYPE html>

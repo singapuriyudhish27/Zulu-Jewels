@@ -6,7 +6,11 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "node scripts/migrate.js",
+    "db:push": "drizzle-kit push",
+    "db:migrate-from-mongo": "node scripts/migrate-mongo-to-pg.js"
   },
   "dependencies": {
     "@react-pdf/renderer": "^4.5.1",
@@ -14,11 +18,12 @@
     "@stripe/stripe-js": "^8.7.0",
     "bcryptjs": "^3.0.3",
     "cloudinary": "^1.41.3",
+    "drizzle-orm": "^0.45.4",
     "jsonwebtoken": "^9.0.3",
     "lucide-react": "^0.563.0",
-    "mongoose": "^9.7.2",
     "next": "15.1.0",
     "nodemailer": "^8.0.1",
+    "pg": "^8.23.1",
     "razorpay": "^2.9.6",
     "react": "19.2.3",
     "react-dom": "19.2.3",
@@ -28,6 +33,7 @@
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",
+    "drizzle-kit": "^0.31.11",
     "eslint": "^8.57.1",
     "eslint-config-next": "^15.1.0",
     "tailwindcss": "^4",

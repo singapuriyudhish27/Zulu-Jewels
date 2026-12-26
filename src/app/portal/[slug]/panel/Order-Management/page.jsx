@@ -323,7 +323,7 @@ export default function OrderManagementPage() {
     const partnerIds = [...new Set(matchingZones.map(z => z.partner_id?.toString()).filter(Boolean))];
     
     // Map to partner objects
-    let eligible = shippingPartners.filter(p => p.status && partnerIds.includes(p._id?.toString()));
+    let eligible = shippingPartners.filter(p => p.status && partnerIds.includes((p._id || p.id)?.toString()));
     
     // Fallback to all active partners if none matched
     if (eligible.length === 0) {

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
+import { eq } from "drizzle-orm";
 import { connectDB } from "@/lib/db";
-import User from "@/lib/models/User";
+import { users } from "@/db/schema";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { rateLimit } from "@/lib/rateLimit";
@@ -21,15 +22,20 @@ export async function POST(req) {
         if (newPassword.length < 8 || newPassword.length > 72) {
             return NextResponse.json({ message: "Password must be between 8 and 72 characters long" }, { status: 400 });
         }
-        await connectDB();
 
+        const db = await connectDB();
         const normalizedEmail = email.toLowerCase().trim();
-        const user = await User.findOne({ email: normalizedEmail });
+
+        const [user] = await db
+            .select()
+            .from(users)
+            .where(eq(users.email, normalizedEmail))
+            .limit(1);
+
         if (!user) {
             return NextResponse.json({ message: "User not found" }, { status: 404 });
         }
 
-        // Verify the JWT token using the dynamic secret (JWT_SECRET + current password hash)
         const tokenSecret = process.env.JWT_SECRET + user.password_hash;
         try {
             jwt.verify(token, tokenSecret);
@@ -38,12 +44,13 @@ export async function POST(req) {
             return NextResponse.json({ message: "The password reset link is invalid or has expired." }, { status: 400 });
         }
 
-        // Hash new password and update
         const hashedPassword = await bcrypt.hash(newPassword, 12);
-        await User.updateOne({ email: normalizedEmail }, { password_hash: hashedPassword });
+        await db
+            .update(users)
+            .set({ password_hash: hashedPassword, updated_at: new Date() })
+            .where(eq(users.email, normalizedEmail));
 
         return NextResponse.json({ message: "Password updated successfully. You can now log in." }, { status: 200 });
-
     } catch (error) {
         console.error("Password reset route error:", error);
         return NextResponse.json({ message: "Internal Server Error" }, { status: 500 });

@@ -1,5 +1,6 @@
+import { eq } from 'drizzle-orm';
 import { connectDB } from '@/lib/db';
-import SiteSetting from '@/lib/models/SiteSetting';
+import { siteSettings } from '@/db/schema';
 
 function toIso(value) {
   if (!value) return null;
@@ -18,19 +19,35 @@ export function computeMaintenanceActive(settings) {
 }
 
 export async function getSiteSettings() {
-  await connectDB();
-  let settings = await SiteSetting.findOne();
+  const db = await connectDB();
+  const [existing] = await db
+    .select()
+    .from(siteSettings)
+    .where(eq(siteSettings.id, 1))
+    .limit(1);
 
-  if (!settings) {
-    settings = await SiteSetting.create({
+  if (existing) return existing;
+
+  const [inserted] = await db
+    .insert(siteSettings)
+    .values({
+      id: 1,
       maintenance_enabled: false,
       maintenance_message: null,
       maintenance_starts_at: null,
       maintenance_ends_at: null,
-    });
-  }
+    })
+    .onConflictDoNothing({ target: siteSettings.id })
+    .returning();
 
-  return settings;
+  if (inserted) return inserted;
+
+  const [fallback] = await db
+    .select()
+    .from(siteSettings)
+    .where(eq(siteSettings.id, 1))
+    .limit(1);
+  return fallback;
 }
 
 export async function getMaintenanceStatus() {

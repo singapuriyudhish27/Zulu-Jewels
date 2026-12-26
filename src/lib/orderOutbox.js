@@ -1,98 +1,108 @@
 import crypto from 'crypto';
+import { and, eq, sql } from 'drizzle-orm';
 import { connectDB } from './db';
-import OrderSideEffect from './models/OrderSideEffect';
+import { orderSideEffects } from '@/db/schema';
 import { sendOrderEmail } from './emailService';
 import { buildOrderEmailData } from './orderUtils';
 
 let isWorkerActive = false;
 
 /**
- * Single-worker bounded outbox dispatcher.
- * Guaranteed to execute at most 1 job concurrently on 1-vCPU server.
- * Provides at-least-once delivery with deterministic deduplication keys.
+ * Single-worker bounded outbox dispatcher backed by PostgreSQL FOR UPDATE SKIP LOCKED.
+ * Safe across both single-container and multi-replica deployments.
  */
 export async function dispatchOutboxJob() {
-    if (isWorkerActive) return;
-    isWorkerActive = true;
+  if (isWorkerActive) return;
+  isWorkerActive = true;
 
-    try {
-        await connectDB();
-        
-        while (true) {
-            const leaseToken = crypto.randomUUID();
-            const now = new Date();
-            const leaseDurationMs = 60000; // 1 minute lease
-            const leaseExpiresAt = new Date(now.getTime() + leaseDurationMs);
+  try {
+    const db = await connectDB();
 
-            // Atomically acquire next eligible side-effect job
-            const job = await OrderSideEffect.findOneAndUpdate(
-                {
-                    status: { $in: ['PENDING', 'FAILED'] },
-                    next_attempt_at: { $lte: now },
-                    attempt_count: { $lt: 5 },
-                    $or: [
-                        { lease_token: null },
-                        { lease_expires_at: { $lt: now } }
-                    ]
-                },
-                {
-                    $set: { 
-                        status: 'PROCESSING', 
-                        lease_token: leaseToken, 
-                        lease_expires_at: leaseExpiresAt 
-                    },
-                    $inc: { attempt_count: 1 }
-                },
-                { sort: { next_attempt_at: 1 }, new: true }
-            );
+    while (true) {
+      const leaseToken = crypto.randomUUID();
+      const now = new Date();
+      const leaseExpiresAt = new Date(now.getTime() + 60000); // 1 minute lease
 
-            if (!job) {
-                break; // No pending jobs in outbox
-            }
+      // Atomically claim next eligible job with FOR UPDATE SKIP LOCKED
+      const claimed = await db.execute(sql`
+        WITH next_job AS (
+          SELECT id
+          FROM order_side_effects
+          WHERE status IN ('PENDING', 'FAILED')
+            AND next_attempt_at <= ${now.toISOString()}::timestamptz
+            AND attempt_count < 5
+            AND (lease_token IS NULL OR lease_expires_at < ${now.toISOString()}::timestamptz)
+          ORDER BY next_attempt_at ASC
+          LIMIT 1
+          FOR UPDATE SKIP LOCKED
+        )
+        UPDATE order_side_effects o
+        SET status = 'PROCESSING',
+            lease_token = ${leaseToken},
+            lease_expires_at = ${leaseExpiresAt.toISOString()}::timestamptz,
+            attempt_count = o.attempt_count + 1,
+            updated_at = NOW()
+        FROM next_job
+        WHERE o.id = next_job.id
+        RETURNING o.*
+      `);
 
-            try {
-                const emailData = await buildOrderEmailData(job.order_id);
-                if (emailData) {
-                    await sendOrderEmail(job.type, emailData);
-                }
+      const job = claimed.rows?.[0];
+      if (!job) {
+        break;
+      }
 
-                // Mark completed and release lease
-                await OrderSideEffect.updateOne(
-                    { _id: job._id, lease_token: leaseToken },
-                    { 
-                        $set: { 
-                            status: 'COMPLETED', 
-                            lease_token: null, 
-                            lease_expires_at: null,
-                            last_error: null 
-                        } 
-                    }
-                );
-            } catch (jobErr) {
-                console.error(`[OrderOutbox] Job ${job.operation_key} failed:`, jobErr.message);
-                
-                // Exponential backoff: 2s, 4s, 8s, 16s...
-                const backoffMs = Math.pow(2, job.attempt_count) * 2000;
-                const nextAttempt = new Date(Date.now() + backoffMs);
-
-                await OrderSideEffect.updateOne(
-                    { _id: job._id, lease_token: leaseToken },
-                    { 
-                        $set: { 
-                            status: 'FAILED', 
-                            lease_token: null, 
-                            next_attempt_at: nextAttempt,
-                            last_error: jobErr.message 
-                        } 
-                    }
-                );
-            }
+      try {
+        const emailData = await buildOrderEmailData(job.order_id);
+        if (emailData) {
+          await sendOrderEmail(job.type, emailData);
         }
-    } catch (workerErr) {
-        console.error('[OrderOutbox] Worker loop error:', workerErr.message);
-    } finally {
-        isWorkerActive = false;
+
+        await db
+          .update(orderSideEffects)
+          .set({
+            status: 'COMPLETED',
+            lease_token: null,
+            lease_expires_at: null,
+            last_error: null,
+            updated_at: new Date(),
+          })
+          .where(
+            and(
+              eq(orderSideEffects.id, job.id),
+              eq(orderSideEffects.lease_token, leaseToken)
+            )
+          );
+      } catch (jobErr) {
+        console.error(`[OrderOutbox] Job ${job.operation_key} failed:`, jobErr.message);
+
+        // Exponential backoff: 2s, 4s, 8s, 16s...
+        const backoffMs = Math.pow(2, job.attempt_count) * 2000;
+        const nextAttempt = new Date(Date.now() + backoffMs);
+
+        await db
+          .update(orderSideEffects)
+          .set({
+            status: 'FAILED',
+            lease_token: null,
+            lease_expires_at: null,
+            next_attempt_at: nextAttempt,
+            last_error: jobErr.message,
+            updated_at: new Date(),
+          })
+          .where(
+            and(
+              eq(orderSideEffects.id, job.id),
+              eq(orderSideEffects.lease_token, leaseToken)
+            )
+          );
+      }
     }
+  } catch (workerErr) {
+    console.error('[OrderOutbox] Worker loop error:', workerErr.message);
+  } finally {
+    isWorkerActive = false;
+  }
 }
 
 /**
@@ -101,12 +111,12 @@ export async function dispatchOutboxJob() {
  */
 let schedulerStarted = false;
 export function startOutboxScheduler(intervalMs = 30000) {
-    if (schedulerStarted || typeof window !== 'undefined') return;
-    schedulerStarted = true;
-    const timer = setInterval(() => {
-        dispatchOutboxJob().catch(err => {
-            console.error('[OrderOutbox] Scheduler run error:', err.message);
-        });
-    }, intervalMs);
-    if (timer.unref) timer.unref();
+  if (schedulerStarted || typeof window !== 'undefined') return;
+  schedulerStarted = true;
+  const timer = setInterval(() => {
+    dispatchOutboxJob().catch((err) => {
+      console.error('[OrderOutbox] Scheduler run error:', err.message);
+    });
+  }, intervalMs);
+  if (timer.unref) timer.unref();
 }

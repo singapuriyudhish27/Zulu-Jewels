@@ -1,11 +1,10 @@
+import { eq } from 'drizzle-orm';
 import { connectDB } from '@/lib/db';
-import Category from '@/lib/models/Category';
-import Product from '@/lib/models/Product';
+import { categories, products } from '@/db/schema';
 
 export default async function sitemap() {
   const baseUrl = 'https://www.zulujewellers.com';
-  
-  // Static paths
+
   const routes = [
     '',
     '/Pages',
@@ -21,24 +20,24 @@ export default async function sitemap() {
   }));
 
   try {
-    await connectDB();
-    
-    // Dynamic Categories
-    const categories = await Category.find();
-    const categoryRoutes = categories.map((cat) => ({
-      url: `${baseUrl}/Pages/Products?category=${cat._id.toString()}`,
+    const db = await connectDB();
+
+    const catRows = await db.select({ id: categories.id }).from(categories);
+    const categoryRoutes = catRows.map((cat) => ({
+      url: `${baseUrl}/Pages/Products?category=${cat.id}`,
       lastModified: new Date(),
       changeFrequency: 'weekly',
       priority: 0.7,
     }));
 
-    // Dynamic Products
-    const products = await Product.find({ is_deleted: false })
-        .select('_id updated_at')
-        .limit(5000)
-        .lean();
-    const productRoutes = products.map((prod) => ({
-      url: `${baseUrl}/Pages/Products/${prod._id.toString()}`,
+    const prodRows = await db
+      .select({ id: products.id, updated_at: products.updated_at })
+      .from(products)
+      .where(eq(products.is_deleted, false))
+      .limit(5000);
+
+    const productRoutes = prodRows.map((prod) => ({
+      url: `${baseUrl}/Pages/Products/${prod.id}`,
       lastModified: prod.updated_at || new Date(),
       changeFrequency: 'weekly',
       priority: 0.6,

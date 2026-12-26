@@ -1,34 +1,36 @@
 import { NextResponse } from "next/server";
+import { asc, desc } from "drizzle-orm";
 import { connectDB } from "@/lib/db";
-import ShippingZone from "@/lib/models/ShippingZone";
-import ShippingPartner from "@/lib/models/ShippingPartner";
-import PaymentOption from "@/lib/models/PaymentOption";
-import Transaction from "@/lib/models/Transaction";
-
+import {
+    shippingZones,
+    shippingPartners,
+    paymentOptions,
+    transactions,
+} from "@/db/schema";
 import { verifyAdminFromRequest } from "@/lib/adminAuth";
 
-//Get The Shipping & Payment Data
 export async function GET(req) {
     const auth = await verifyAdminFromRequest(req);
     if (!auth.ok) {
         return NextResponse.json({ message: auth.message }, { status: auth.status });
     }
     try {
-        await connectDB();
+        const db = await connectDB();
 
-        const shippingZones = await ShippingZone.find().sort({ zone_name: 1 });
-        const shippingPartners = await ShippingPartner.find().sort({ partner_name: 1 });
-        const paymentOptions = await PaymentOption.find().sort({ category: 1 });
-        const transactions = await Transaction.find().sort({ created_at: -1 }).limit(100);
-
+        const [zoneRows, partnerRows, paymentRows, txRows] = await Promise.all([
+            db.select().from(shippingZones).orderBy(asc(shippingZones.zone_name)),
+            db.select().from(shippingPartners).orderBy(asc(shippingPartners.partner_name)),
+            db.select().from(paymentOptions).orderBy(asc(paymentOptions.category)),
+            db.select().from(transactions).orderBy(desc(transactions.created_at)).limit(100),
+        ]);
 
         return NextResponse.json({
             success: true,
             data: {
-                shipping_zones: shippingZones,
-                shipping_partners: shippingPartners,
-                payment_options: paymentOptions,
-                transactions: transactions,
+                shipping_zones: zoneRows,
+                shipping_partners: partnerRows,
+                payment_options: paymentRows,
+                transactions: txRows,
             }
         }, { status: 200 });
     } catch (error) {

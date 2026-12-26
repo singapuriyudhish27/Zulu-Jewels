@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
+import { and, eq, sql } from "drizzle-orm";
 import { connectDB } from "@/lib/db";
-import Coupon from "@/lib/models/Coupon";
+import { coupons } from "@/db/schema";
 import { cookies } from "next/headers";
 import jwt from "jsonwebtoken";
 
@@ -15,12 +16,6 @@ async function getUserFromCookie() {
     }
 }
 
-/**
- * POST /api/Pages/cart/Calculate
- * Validates a coupon code and calculates the verified discount.
- * Body: { coupon_code: string, cart_total: number }
- * Response: { valid: boolean, discount_amount: number, final_total: number, message: string }
- */
 export async function POST(req) {
     try {
         const user = await getUserFromCookie();
@@ -41,13 +36,18 @@ export async function POST(req) {
             );
         }
 
-        await connectDB();
+        const db = await connectDB();
 
-        // Fetch the coupon (case-insensitive)
-        const coupon = await Coupon.findOne({
-            coupon_code: { $regex: new RegExp(`^${coupon_code.trim()}$`, "i") },
-            is_active: true,
-        }).lean();
+        const [coupon] = await db
+            .select()
+            .from(coupons)
+            .where(
+                and(
+                    sql`LOWER(${coupons.coupon_code}) = LOWER(${coupon_code.trim()})`,
+                    eq(coupons.is_active, true)
+                )
+            )
+            .limit(1);
 
         if (!coupon) {
             return NextResponse.json(
@@ -56,7 +56,6 @@ export async function POST(req) {
             );
         }
 
-        // Check expiry
         if (coupon.valid_until && new Date(coupon.valid_until) < new Date()) {
             return NextResponse.json(
                 { valid: false, message: "This coupon has expired." },
@@ -64,7 +63,6 @@ export async function POST(req) {
             );
         }
 
-        // Check minimum order amount
         if (coupon.min_order_amount && cart_total < coupon.min_order_amount) {
             return NextResponse.json(
                 {
@@ -75,11 +73,9 @@ export async function POST(req) {
             );
         }
 
-        // Calculate discount
         let discount_amount = 0;
         if (coupon.discount_type === "%") {
             discount_amount = (cart_total * coupon.discount) / 100;
-            // Apply max_discount cap if set
             if (coupon.max_discount && discount_amount > coupon.max_discount) {
                 discount_amount = coupon.max_discount;
             }
@@ -87,7 +83,6 @@ export async function POST(req) {
             discount_amount = coupon.discount;
         }
 
-        // Ensure discount doesn't exceed cart total
         discount_amount = Math.min(discount_amount, cart_total);
         discount_amount = parseFloat(discount_amount.toFixed(2));
 

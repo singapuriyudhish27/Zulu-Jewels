@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server";
+import { eq } from "drizzle-orm";
 import { verifyAdminFromRequest } from "@/lib/adminAuth";
 import { getTransporter } from "@/lib/email/mailer";
 import { connectDB } from "@/lib/db";
-import User from "@/lib/models/User";
+import { users } from "@/db/schema";
 
 function escapeHtml(text) {
   if (typeof text !== 'string') return '';
@@ -29,9 +30,13 @@ export async function POST(req) {
             }, { status: 400 });
         }
 
-        await connectDB();
-        // Check database to ensure target is a registered user
-        const customerExists = await User.findOne({ email: to });
+        const db = await connectDB();
+        const [customerExists] = await db
+            .select({ id: users.id })
+            .from(users)
+            .where(eq(users.email, to))
+            .limit(1);
+
         if (!customerExists) {
             return NextResponse.json({
                 success: false,
@@ -39,15 +44,13 @@ export async function POST(req) {
             }, { status: 400 });
         }
 
-        // Configure Nodemailer
         const transporter = getTransporter();
         const escapedMessage = escapeHtml(message).replace(/\n/g, '<br>');
 
-        // Set up email options
         const mailOptions = {
             from: `"Zulu Jewels" <${process.env.SMTP_USER}>`,
-            to: to,
-            subject: subject,
+            to,
+            subject,
             html: `
                 <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; line-height: 1.6; color: #2c2c2c;">
                     <h2 style="color: #d4af37; border-bottom: 2px solid #d4af37; padding-bottom: 10px;">Message from Zulu Jewels</h2>
@@ -62,14 +65,9 @@ export async function POST(req) {
             `,
         };
 
-        // Send the email
         await transporter.sendMail(mailOptions);
 
-        return NextResponse.json({
-            success: true,
-            message: "Email sent successfully"
-        }, { status: 200 });
-
+        return NextResponse.json({ success: true, message: "Email sent successfully" }, { status: 200 });
     } catch (error) {
         console.error("Error sending customer email:", error);
         return NextResponse.json({

@@ -42,6 +42,13 @@ html, body {
   overflow-x: hidden;
 }
 
+/* Responsive Density: Exactly replicates 75% browser zoom density across all rem-based units */
+@media (min-width: 1024px) {
+  html {
+    font-size: 75%; /* Scales all rem-based Tailwind sizes (padding, text, containers, gaps) to exactly 75% */
+  }
+}
+
 /* ==========================================================================
    SHOPPING CART PAGE UTILITIES (Refactored for mobile-first responsiveness)
    ========================================================================== */

@@ -41,14 +41,14 @@ export async function sendOrderEmail(type, data) {
 
     const toEmail = data.user?.email;
     if (!toEmail) {
-        console.warn(`[EmailService] No recipient email found for order ${data.order?._id}. Skipping.`);
+        console.warn(`[EmailService] No recipient email found for order ${data.order?.id || data.order?._id}. Skipping.`);
         return;
     }
 
     // Build template (subject + HTML body)
     const { subject, html } = templateFn(data);
 
-    const orderId = String(data.order._id).slice(-8).toUpperCase();
+    const orderId = String(data.order.id || data.order._id).slice(-8).toUpperCase();
 
     const mailOptions = {
         from: `"Zulu Jewels" <${process.env.SMTP_USER}>`,

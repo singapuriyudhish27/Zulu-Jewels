@@ -1,81 +1,105 @@
 import ProductsClient from './ProductsClient';
+import { and, asc, desc, eq, ilike, inArray, or } from "drizzle-orm";
 import { connectDB } from "@/lib/db";
-import Category from "@/lib/models/Category";
-import Product from "@/lib/models/Product";
-import ProductImage from "@/lib/models/ProductImage";
+import { categories, products, productImages } from "@/db/schema";
+import { isValidId } from "@/lib/validators";
 
 export const revalidate = 60;
 
 async function getProductsData(categoryId, search) {
   try {
-    await connectDB();
+    const db = await connectDB();
 
-    // Build category filter
-    let categoryFilter = {};
+    let cats;
     if (categoryId) {
-      if (typeof categoryId === 'string' && /^[0-9a-fA-F]{24}$/.test(categoryId)) {
-        categoryFilter = { _id: categoryId };
-      } else {
-        categoryFilter = { _id: null };
-      }
+      if (!isValidId(categoryId)) return [];
+      cats = await db
+        .select({
+          id: categories.id,
+          name: categories.name,
+          image_url: categories.image_url,
+        })
+        .from(categories)
+        .where(eq(categories.id, categoryId))
+        .orderBy(asc(categories.name));
+    } else {
+      cats = await db
+        .select({
+          id: categories.id,
+          name: categories.name,
+          image_url: categories.image_url,
+        })
+        .from(categories)
+        .orderBy(asc(categories.name));
     }
-    const cats = await Category.find(categoryFilter)
-      .select('_id name image_url')
-      .sort({ name: 1 })
-      .lean();
 
     if (!cats.length) return [];
 
-    const catIds = cats.map(c => c._id);
+    const catIds = cats.map((c) => c.id);
+    const conditions = [
+      eq(products.is_deleted, false),
+      inArray(products.category_id, catIds),
+    ];
 
-    // Build product filter
-    const productFilter = { is_deleted: false, category_id: { $in: catIds } };
     if (search) {
-      // Escape special regex characters to prevent ReDoS
-      const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const regex = new RegExp(escapedSearch, 'i');
-      productFilter.$or = [{ name: regex }, { description: regex }];
+      const pattern = `%${search.slice(0, 60).trim()}%`;
+      if (pattern.length > 2) {
+        conditions.push(or(ilike(products.name, pattern), ilike(products.description, pattern)));
+      }
     }
 
-    // Single batch query for all matching products
-    const products = await Product.find(productFilter)
-      .select('_id category_id name description price is_active gender created_at updated_at')
-      .sort({ _id: -1 })
-      .lean();
+    const productRows = await db
+      .select({
+        id: products.id,
+        category_id: products.category_id,
+        name: products.name,
+        description: products.description,
+        price: products.price,
+        is_active: products.is_active,
+        gender: products.gender,
+        created_at: products.created_at,
+        updated_at: products.updated_at,
+      })
+      .from(products)
+      .where(and(...conditions))
+      .orderBy(desc(products.created_at));
 
-    const productIds = products.map(p => p._id);
+    const productIds = productRows.map((p) => p.id);
 
-    // Single batch query for all images belonging to these products
     const images = productIds.length > 0
-      ? await ProductImage.find({ product_id: { $in: productIds } })
-          .select('_id product_id variant_id media_url is_primary is_hover')
-          .sort({ variant_id: 1, media_url: 1 })
-          .lean()
+      ? await db
+          .select({
+            id: productImages.id,
+            product_id: productImages.product_id,
+            variant_id: productImages.variant_id,
+            media_url: productImages.media_url,
+            is_primary: productImages.is_primary,
+            is_hover: productImages.is_hover,
+          })
+          .from(productImages)
+          .where(inArray(productImages.product_id, productIds))
+          .orderBy(asc(productImages.variant_id), asc(productImages.media_url))
       : [];
 
-    // Group images by product_id in-memory
     const imagesMap = {};
     for (const img of images) {
-      const pid = img.product_id.toString();
-      if (!imagesMap[pid]) imagesMap[pid] = [];
-      imagesMap[pid].push({
-        id: img._id.toString(),
-        variant_id: img.variant_id?.toString() || null,
+      if (!imagesMap[img.product_id]) imagesMap[img.product_id] = [];
+      imagesMap[img.product_id].push({
+        id: img.id,
+        variant_id: img.variant_id || null,
         image_url: img.media_url,
         is_primary: Boolean(img.is_primary),
         is_hover: Boolean(img.is_hover),
       });
     }
 
-    // Group products by category_id in-memory
     const productsByCat = {};
-    for (const p of products) {
-      const cid = p.category_id?.toString();
-      if (!cid) continue;
-      if (!productsByCat[cid]) productsByCat[cid] = [];
-      productsByCat[cid].push({
-        id: p._id.toString(),
-        category_id: cid,
+    for (const p of productRows) {
+      if (!p.category_id) continue;
+      if (!productsByCat[p.category_id]) productsByCat[p.category_id] = [];
+      productsByCat[p.category_id].push({
+        id: p.id,
+        category_id: p.category_id,
         name: p.name,
         description: p.description,
         price: p.price,
@@ -83,19 +107,17 @@ async function getProductsData(categoryId, search) {
         gender: p.gender,
         created_at: p.created_at ? new Date(p.created_at).toISOString() : null,
         updated_at: p.updated_at ? new Date(p.updated_at).toISOString() : null,
-        images: imagesMap[p._id.toString()] || [],
+        images: imagesMap[p.id] || [],
         swatches: []
       });
     }
 
-    // Assemble category hierarchy
     const categoriesResult = [];
     for (const cat of cats) {
-      const catIdStr = cat._id.toString();
-      const catProducts = productsByCat[catIdStr] || [];
+      const catProducts = productsByCat[cat.id] || [];
       if (catProducts.length > 0 || !search) {
         categoriesResult.push({
-          id: catIdStr,
+          id: cat.id,
           name: cat.name,
           image: cat.image_url,
           products: catProducts
@@ -110,18 +132,23 @@ async function getProductsData(categoryId, search) {
   }
 }
 
-// Generate Dynamic Metadata for the Product Listing Page
 export async function generateMetadata({ searchParams }) {
   const { category, search } = await searchParams;
-  await connectDB();
-
   let categoryName = 'All Collections';
-  if (category && typeof category === 'string' && /^[0-9a-fA-F]{24}$/.test(category)) {
-    const cat = await Category.findById(category);
-    if (cat) categoryName = cat.name;
+
+  if (category && isValidId(category)) {
+    try {
+      const db = await connectDB();
+      const [cat] = await db
+        .select({ name: categories.name })
+        .from(categories)
+        .where(eq(categories.id, category))
+        .limit(1);
+      if (cat) categoryName = cat.name;
+    } catch {}
   }
 
-  const title = search 
+  const title = search
     ? `Search Results for "${search}" | Zulu Jewellers`
     : `${categoryName} | Premium Lab-Grown Diamonds | Zulu Jewellers`;
 
@@ -129,16 +156,14 @@ export async function generateMetadata({ searchParams }) {
     ? `Browse search results for "${search}" at Zulu Jewellers. Find sustainable, beautifully crafted lab-grown diamonds.`
     : `Explore the Zulu Jewellers ${categoryName} Collection. Certified lab-grown diamond rings, earrings, pendants, and bracelets.`;
 
-  const canonicalUrl = category 
+  const canonicalUrl = category
     ? `https://zulujewellers.com/Pages/Products?category=${category}`
     : 'https://zulujewellers.com/Pages/Products';
 
   return {
     title,
     description,
-    alternates: {
-      canonical: canonicalUrl,
-    },
+    alternates: { canonical: canonicalUrl },
     openGraph: {
       title,
       description,
@@ -156,7 +181,7 @@ export async function generateMetadata({ searchParams }) {
 
 export default async function ProductsPage({ searchParams }) {
   const { category, search } = await searchParams;
-  const categories = await getProductsData(category, search);
+  const catList = await getProductsData(category, search);
 
-  return <ProductsClient initialCategories={categories} />;
+  return <ProductsClient initialCategories={catList} />;
 }

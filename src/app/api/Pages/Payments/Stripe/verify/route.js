@@ -1,20 +1,19 @@
 import { NextResponse } from "next/server";
 import Stripe from "stripe";
+import { eq } from "drizzle-orm";
 import { cookies } from "next/headers";
 import jwt from "jsonwebtoken";
 import { connectDB } from "@/lib/db";
 import { processOrderSuccess } from "@/lib/orderUtils";
-import CheckoutSession from "@/lib/models/CheckoutSession";
+import { checkoutSessions } from "@/db/schema";
 
-// Helper function to extract user from session cookie
 async function getUserFromCookie() {
     const cookieStore = await cookies();
     const cookie = cookieStore.get("zulu_jewels")?.value;
     if (!cookie) return null;
     try {
-        const decoded = jwt.verify(cookie, process.env.JWT_SECRET);
-        return decoded;
-    } catch (err) {
+        return jwt.verify(cookie, process.env.JWT_SECRET);
+    } catch {
         return null;
     }
 }
@@ -35,26 +34,28 @@ export async function POST(req) {
             return NextResponse.json({ message: "Stripe is not configured on the server." }, { status: 500 });
         }
 
-        await connectDB();
+        const db = await connectDB();
         const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
-        // 1. Server-side retrieve payment intent from Stripe API directly
         const paymentIntent = await stripe.paymentIntents.retrieve(paymentIntentId);
-        
+
         if (paymentIntent.status !== "succeeded") {
             return NextResponse.json({ message: "Payment has not succeeded" }, { status: 400 });
         }
 
         const { userId, specificItem: specificItemStr, checkout_id } = paymentIntent.metadata || {};
 
-        // 2. Security: Verify that the payment intent belongs to the logged-in user
         if (userId && userId !== user.userId) {
             return NextResponse.json({ message: "Payment intent user mismatch" }, { status: 403 });
         }
 
-        // 3. Server-authoritative CheckoutSession verification (amount & currency match)
         if (checkout_id) {
-            const checkoutSession = await CheckoutSession.findOne({ checkout_id }).lean();
+            const [checkoutSession] = await db
+                .select()
+                .from(checkoutSessions)
+                .where(eq(checkoutSessions.checkout_id, checkout_id))
+                .limit(1);
+
             if (checkoutSession) {
                 if (paymentIntent.amount !== checkoutSession.pricing.total_paise) {
                     console.error(`[Stripe Verify] Amount mismatch: received ${paymentIntent.amount}, expected ${checkoutSession.pricing.total_paise}`);
@@ -71,12 +72,11 @@ export async function POST(req) {
         if (specificItemStr && specificItemStr !== "null") {
             try {
                 specificItem = JSON.parse(specificItemStr);
-            } catch (_) {}
+            } catch {}
         }
 
         const receipt_url = paymentIntent.charges?.data?.[0]?.receipt_url || `https://dashboard.stripe.com/payments/${paymentIntent.id}`;
-        
-        // 4. Process order creation through crash-safe state machine
+
         const result = await processOrderSuccess(user.userId, {
             provider: "stripe",
             payment_method: "Stripe",
@@ -89,7 +89,6 @@ export async function POST(req) {
         });
 
         return NextResponse.json({ success: true, orderId: result.orderId }, { status: 200 });
-
     } catch (error) {
         console.error("Error Verifying Stripe Payment:", error);
         return NextResponse.json({ message: error.message || "Order creation failed" }, { status: 500 });

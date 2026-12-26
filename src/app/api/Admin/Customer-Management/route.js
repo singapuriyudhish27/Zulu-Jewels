@@ -1,10 +1,7 @@
 import { NextResponse } from "next/server";
+import { count, desc, inArray, sql } from "drizzle-orm";
 import { connectDB } from "@/lib/db";
-import Customer from "@/lib/models/Customer";
-import User from "@/lib/models/User";
-import Order from "@/lib/models/Order";
-import OrderItem from "@/lib/models/OrderItem";
-
+import { customers, users, orders, orderItems } from "@/db/schema";
 import { verifyAdminFromRequest } from "@/lib/adminAuth";
 
 export async function GET(req) {
@@ -13,91 +10,107 @@ export async function GET(req) {
         return NextResponse.json({ message: auth.message }, { status: auth.status });
     }
     try {
-        await connectDB();
+        const db = await connectDB();
 
         const url = new URL(req.url);
         const page = Math.max(parseInt(url.searchParams.get("page") || "1", 10), 1);
         const limit = Math.min(Math.max(parseInt(url.searchParams.get("limit") || "20", 10), 1), 100);
-        const skip = (page - 1) * limit;
+        const offset = (page - 1) * limit;
 
-        const totalCustomers = await Customer.countDocuments();
-        const customers = await Customer.find().sort({ _id: -1 }).skip(skip).limit(limit).lean();
+        const [{ value: totalCustomersRaw }] = await db.select({ value: count() }).from(customers);
+        const totalCustomers = Number(totalCustomersRaw || 0);
 
-        const userIds = customers.map(c => c.user_id).filter(Boolean);
-        const customerIds = customers.map(c => c._id);
+        const customerRows = await db
+            .select()
+            .from(customers)
+            .orderBy(desc(customers.created_at))
+            .limit(limit)
+            .offset(offset);
 
-        // Fetch users in bulk — only the fields the UI needs
-        const users = await User.find({ _id: { $in: userIds } })
-            .select('firstName lastName email phone is_active is_verified')
-            .lean();
-        
-        const usersMap = {};
-        for (const u of users) {
-            usersMap[u._id.toString()] = u;
-        }
+        const userIds = [...new Set(customerRows.map((c) => c.user_id).filter(Boolean))];
+        const customerIds = customerRows.map((c) => c.id);
 
-        // Fetch orders in bulk — only fields needed by the UI list
-        const orders = await Order.find({ customer_id: { $in: customerIds } })
-            .select('_id customer_id order_date payment_method is_paid status created_at')
-            .sort({ created_at: -1 })
-            .lean();
-        
+        const userRows = userIds.length > 0
+            ? await db
+                .select({
+                    id: users.id,
+                    firstName: users.firstName,
+                    lastName: users.lastName,
+                    email: users.email,
+                    phone: users.phone,
+                    is_active: users.is_active,
+                    is_verified: users.is_verified,
+                })
+                .from(users)
+                .where(inArray(users.id, userIds))
+            : [];
+        const usersMap = Object.fromEntries(userRows.map((u) => [u.id, u]));
+
+        const orderRows = customerIds.length > 0
+            ? await db
+                .select({
+                    id: orders.id,
+                    customer_id: orders.customer_id,
+                    order_date: orders.order_date,
+                    payment_method: orders.payment_method,
+                    is_paid: orders.is_paid,
+                    status: orders.status,
+                    created_at: orders.created_at,
+                })
+                .from(orders)
+                .where(inArray(orders.customer_id, customerIds))
+                .orderBy(desc(orders.created_at))
+            : [];
+
         const ordersMap = {};
-        for (const o of orders) {
-            const cid = o.customer_id.toString();
-            if (!ordersMap[cid]) ordersMap[cid] = [];
-            ordersMap[cid].push(o);
+        for (const o of orderRows) {
+            if (!ordersMap[o.customer_id]) ordersMap[o.customer_id] = [];
+            ordersMap[o.customer_id].push(o);
         }
 
-        const orderIds = orders.map(o => o._id);
+        const orderIds = orderRows.map((o) => o.id);
+        const orderTotals = orderIds.length > 0
+            ? await db
+                .select({
+                    order_id: orderItems.order_id,
+                    total: sql`COALESCE(SUM(${orderItems.price} * ${orderItems.quantity}), 0)::float8`,
+                    item_count: sql`COALESCE(SUM(${orderItems.quantity}), 0)::int`,
+                })
+                .from(orderItems)
+                .where(inArray(orderItems.order_id, orderIds))
+                .groupBy(orderItems.order_id)
+            : [];
 
-        // Aggregate total_spent and item_count per order in a SINGLE DB round-trip.
-        // This replaces the previous bulk OrderItem.find() that fetched every row for every order,
-        // which could be thousands of records for 100 customers.
-        const orderTotals = await OrderItem.aggregate([
-            { $match: { order_id: { $in: orderIds } } },
-            {
-                $group: {
-                    _id: '$order_id',
-                    total: { $sum: { $multiply: ['$price', '$quantity'] } },
-                    item_count: { $sum: '$quantity' },
-                }
-            }
-        ]);
+        const orderTotalsMap = Object.fromEntries(
+            orderTotals.map((ot) => [ot.order_id, { total: Number(ot.total), item_count: Number(ot.item_count) }])
+        );
 
-        const orderTotalsMap = {};
-        for (const ot of orderTotals) {
-            orderTotalsMap[ot._id.toString()] = { total: ot.total, item_count: ot.item_count };
-        }
+        const data = customerRows.map((c) => {
+            const user = c.user_id ? usersMap[c.user_id] : null;
+            const cOrders = ordersMap[c.id] || [];
 
-        const data = customers.map(c => {
-            const user = c.user_id ? usersMap[c.user_id.toString()] : null;
-            const cOrders = ordersMap[c._id.toString()] || [];
-            
-            const orderList = cOrders.map(o => {
-                const totals = orderTotalsMap[o._id.toString()] || { total: 0, item_count: 0 };
+            const orderList = cOrders.map((o) => {
+                const totals = orderTotalsMap[o.id] || { total: 0, item_count: 0 };
                 return {
-                    id: o._id,
+                    id: o.id,
                     order_date: o.order_date,
                     payment_method: o.payment_method,
                     is_paid: o.is_paid,
                     status: o.status,
                     created_at: o.created_at,
-                    // Pre-computed from aggregation — eliminates the need for items[] in UI
                     total_spent: totals.total,
                     item_count: totals.item_count,
-                    // Keep items as empty array so any existing UI spread/map doesn't break
                     items: [],
                 };
             });
 
             return {
-                id: c._id,
+                id: c.id,
                 customer_name: c.customer_name,
                 location: c.location,
                 created_at: c.created_at,
                 user: user ? {
-                    id: user._id,
+                    id: user.id,
                     firstName: user.firstName,
                     lastName: user.lastName,
                     email: user.email,

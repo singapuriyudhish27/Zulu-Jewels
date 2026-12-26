@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
+import { eq, or } from "drizzle-orm";
 import { connectDB } from "@/lib/db";
-import User from "@/lib/models/User";
+import { users } from "@/db/schema";
+import { isUniqueViolation } from "@/lib/validators";
 import { rateLimit } from "@/lib/rateLimit";
 
 export async function POST(req) {
@@ -35,36 +37,37 @@ export async function POST(req) {
             return NextResponse.json({ message: "Password must be between 8 and 72 characters long" }, { status: 400 });
         }
 
-        //Get Connection
-        await connectDB();
-
-
-        
+        const db = await connectDB();
         const normalizedEmail = email.toLowerCase().trim();
 
-        //User Existence Check
-        const existingUser = await User.findOne({
-            $or: [{ email: normalizedEmail }, { phone: contact_number }]
-        });
+        const [existingUser] = await db
+            .select({ id: users.id })
+            .from(users)
+            .where(or(eq(users.email, normalizedEmail), eq(users.phone, contact_number)))
+            .limit(1);
 
         if (existingUser) {
             return NextResponse.json({ message: "User with this email or contact number already exists" }, { status: 409 });
         }
 
-        //Password Hashing
         const hashedPassword = await bcrypt.hash(password, 10);
 
-        //User Insertion
-        const newUser = await User.create({
-            firstName: firstName.trim(),
-            lastName: lastName.trim(),
-            phone: contact_number,
-            email: normalizedEmail,
-            password_hash: hashedPassword
-        });
+        const [newUser] = await db
+            .insert(users)
+            .values({
+                firstName: firstName.trim(),
+                lastName: lastName.trim(),
+                phone: contact_number,
+                email: normalizedEmail,
+                password_hash: hashedPassword,
+            })
+            .returning({ id: users.id });
 
-        return NextResponse.json({ message: "User registered successfully", userId: newUser._id }, { status: 201 });
+        return NextResponse.json({ message: "User registered successfully", userId: newUser.id }, { status: 201 });
     } catch (error) {
+        if (isUniqueViolation(error)) {
+            return NextResponse.json({ message: "User with this email or contact number already exists" }, { status: 409 });
+        }
         console.error("Registeration Error:", error);
         return NextResponse.json({ message: "Internal Server Error" }, { status: 500 });
     }

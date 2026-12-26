@@ -1,8 +1,10 @@
 import { NextResponse } from "next/server";
 import crypto from "crypto";
+import { and, eq, sql } from "drizzle-orm";
 import { connectDB } from "@/lib/db";
 import { processOrderSuccess } from "@/lib/orderUtils";
-import WebhookEvent from "@/lib/models/WebhookEvent";
+import { webhookEvents } from "@/db/schema";
+import { isUniqueViolation } from "@/lib/validators";
 
 export async function POST(req) {
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
@@ -19,7 +21,6 @@ export async function POST(req) {
         return NextResponse.json({ error: "Missing signature header" }, { status: 400 });
     }
 
-    // 1. Verify Razorpay webhook signature
     const expectedSignature = crypto
         .createHmac("sha256", webhookSecret)
         .update(body)
@@ -40,36 +41,49 @@ export async function POST(req) {
     const eventId = payload.event_id || payload.payload?.payment?.entity?.id || `rzp_evt_${Date.now()}`;
     const eventType = payload.event;
 
-    await connectDB();
+    const db = await connectDB();
 
-    // 2. Durable Webhook Deduplication via WebhookEvent
     try {
-        const existingEvent = await WebhookEvent.findOne({ provider: 'razorpay', event_id: eventId }).lean();
-        if (existingEvent && (existingEvent.processing_status === 'PROCESSED' || existingEvent.processing_status === 'PROCESSING')) {
+        const [existingEvent] = await db
+            .select()
+            .from(webhookEvents)
+            .where(and(eq(webhookEvents.provider, 'razorpay'), eq(webhookEvents.event_id, eventId)))
+            .limit(1);
+
+        if (
+            existingEvent &&
+            (existingEvent.processing_status === 'PROCESSED' || existingEvent.processing_status === 'PROCESSING')
+        ) {
             console.log(`[Razorpay Webhook] Duplicate event ${eventId} already handled. Acknowledging.`);
             return NextResponse.json({ status: "ok" });
         }
 
-        await WebhookEvent.findOneAndUpdate(
-            { provider: 'razorpay', event_id: eventId },
-            {
-                $setOnInsert: {
-                    provider: 'razorpay',
-                    event_id: eventId,
-                    event_type: eventType,
-                    processing_status: 'PROCESSING'
-                }
-            },
-            { upsert: true }
-        );
+        if (!existingEvent) {
+            await db.insert(webhookEvents).values({
+                provider: 'razorpay',
+                event_id: eventId,
+                event_type: eventType,
+                processing_status: 'PROCESSING',
+                attempt_count: 1,
+            });
+        } else {
+            await db
+                .update(webhookEvents)
+                .set({
+                    processing_status: 'PROCESSING',
+                    attempt_count: sql`${webhookEvents.attempt_count} + 1`,
+                    updated_at: new Date(),
+                })
+                .where(eq(webhookEvents.id, existingEvent.id));
+        }
     } catch (dupErr) {
-        if (dupErr.code === 11000) {
+        if (isUniqueViolation(dupErr)) {
             console.log(`[Razorpay Webhook] Concurrent duplicate event ${eventId}. Acknowledging.`);
             return NextResponse.json({ status: "ok" });
         }
+        throw dupErr;
     }
 
-    // 3. Process 'payment.captured' or 'order.paid'
     if (eventType === "payment.captured" || eventType === "order.paid") {
         const payment = payload.payload?.payment?.entity;
         if (payment && payment.status === 'captured') {
@@ -88,16 +102,16 @@ export async function POST(req) {
                         currency: payment.currency.toUpperCase()
                     });
 
-                    await WebhookEvent.updateOne(
-                        { provider: 'razorpay', event_id: eventId },
-                        { $set: { processing_status: 'PROCESSED', processed_at: new Date(), last_error: null } }
-                    );
+                    await db
+                        .update(webhookEvents)
+                        .set({ processing_status: 'PROCESSED', processed_at: new Date(), last_error: null, updated_at: new Date() })
+                        .where(and(eq(webhookEvents.provider, 'razorpay'), eq(webhookEvents.event_id, eventId)));
                 } catch (procErr) {
                     console.error("[Razorpay Webhook] Order fulfillment error:", procErr.message);
-                    await WebhookEvent.updateOne(
-                        { provider: 'razorpay', event_id: eventId },
-                        { $set: { processing_status: 'FAILED', last_error: procErr.message } }
-                    );
+                    await db
+                        .update(webhookEvents)
+                        .set({ processing_status: 'FAILED', last_error: procErr.message, updated_at: new Date() })
+                        .where(and(eq(webhookEvents.provider, 'razorpay'), eq(webhookEvents.event_id, eventId)));
                 }
             } else {
                 console.warn("[Razorpay Webhook] Received captured payment without userId in notes");

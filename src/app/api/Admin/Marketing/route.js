@@ -1,30 +1,30 @@
 import { NextResponse } from "next/server";
+import { asc, desc, eq } from "drizzle-orm";
 import { connectDB } from "@/lib/db";
-import Coupon from "@/lib/models/Coupon";
-import Banner from "@/lib/models/Banner";
-import ContentPage from "@/lib/models/ContentPage";
+import { coupons, banners, contentPages } from "@/db/schema";
 import { verifyAdminFromRequest } from "@/lib/adminAuth";
+import { isValidId, isUniqueViolation } from "@/lib/validators";
 
-//Get The Marketing Data
 export async function GET(req) {
     const auth = await verifyAdminFromRequest(req);
     if (!auth.ok) {
         return NextResponse.json({ message: auth.message }, { status: auth.status });
     }
     try {
-        await connectDB();
+        const db = await connectDB();
 
-        const coupons = await Coupon.find().sort({ valid_until: -1 });
-        const banners = await Banner.find().sort({ title: 1 });
-        const contentPages = await ContentPage.find().sort({ updated_at: -1 });
-
+        const [couponRows, bannerRows, contentPageRows] = await Promise.all([
+            db.select().from(coupons).orderBy(desc(coupons.valid_until)),
+            db.select().from(banners).orderBy(asc(banners.title)),
+            db.select().from(contentPages).orderBy(desc(contentPages.updated_at)),
+        ]);
 
         return NextResponse.json({
             success: true,
             data: {
-                coupons,
-                banners,
-                content_pages: contentPages
+                coupons: couponRows,
+                banners: bannerRows,
+                content_pages: contentPageRows
             }
         }, { status: 200 });
     } catch (error) {
@@ -33,64 +33,68 @@ export async function GET(req) {
     }
 }
 
-//Add New Coupon
 export async function POST(req) {
     const auth = await verifyAdminFromRequest(req);
     if (!auth.ok) {
         return NextResponse.json({ message: auth.message }, { status: auth.status });
     }
     try {
-        await connectDB();
+        const db = await connectDB();
         const { coupon_code, discount, discount_type, min_order_amount, max_discount, valid_until, is_active } = await req.json();
 
         if (!coupon_code || !discount || !discount_type) {
             return NextResponse.json({ success: false, message: "Code, Discount, and Type are required" }, { status: 400 });
         }
 
-        await Coupon.create({
+        await db.insert(coupons).values({
             coupon_code,
-            discount,
+            discount: Number(discount),
             discount_type,
-            min_order_amount: min_order_amount || null,
-            max_discount: max_discount || null,
-            valid_until: valid_until || null,
-            is_active: is_active !== undefined ? is_active : true
+            min_order_amount: min_order_amount ? Number(min_order_amount) : null,
+            max_discount: max_discount ? Number(max_discount) : null,
+            valid_until: valid_until ? new Date(valid_until) : null,
+            is_active: is_active !== undefined ? Boolean(is_active) : true
         });
 
         return NextResponse.json({ success: true, message: "Coupon added successfully" }, { status: 201 });
     } catch (error) {
+        if (isUniqueViolation(error)) {
+            return NextResponse.json({ success: false, message: "Coupon code already exists" }, { status: 409 });
+        }
         console.error("Error Adding Coupon:", error);
         return NextResponse.json({ success: false, message: "Error In Backend API Call" }, { status: 500 });
     }
 }
 
-//Edit Coupon
 export async function PUT(req) {
     const auth = await verifyAdminFromRequest(req);
     if (!auth.ok) {
         return NextResponse.json({ message: auth.message }, { status: auth.status });
     }
     try {
-        await connectDB();
+        const db = await connectDB();
         const { id, coupon_code, discount, discount_type, min_order_amount, max_discount, valid_until, is_active } = await req.json();
 
         if (!id || !coupon_code || !discount || !discount_type) {
             return NextResponse.json({ success: false, message: "ID, Code, Discount, and Type are required" }, { status: 400 });
         }
 
-        if (!/^[0-9a-fA-F]{24}$/.test(id)) {
+        if (!isValidId(id)) {
             return NextResponse.json({ success: false, message: "Invalid Coupon ID format" }, { status: 400 });
         }
 
-        await Coupon.updateOne({ _id: id }, {
-            coupon_code,
-            discount,
-            discount_type,
-            min_order_amount: min_order_amount || null,
-            max_discount: max_discount || null,
-            valid_until: valid_until || null,
-            is_active: is_active !== undefined ? is_active : true
-        });
+        await db
+            .update(coupons)
+            .set({
+                coupon_code,
+                discount: Number(discount),
+                discount_type,
+                min_order_amount: min_order_amount ? Number(min_order_amount) : null,
+                max_discount: max_discount ? Number(max_discount) : null,
+                valid_until: valid_until ? new Date(valid_until) : null,
+                is_active: is_active !== undefined ? Boolean(is_active) : true
+            })
+            .where(eq(coupons.id, id));
 
         return NextResponse.json({ success: true, message: "Coupon updated successfully" }, { status: 200 });
     } catch (error) {
@@ -99,14 +103,13 @@ export async function PUT(req) {
     }
 }
 
-//Delete Coupon
 export async function DELETE(req) {
     const auth = await verifyAdminFromRequest(req);
     if (!auth.ok) {
         return NextResponse.json({ message: auth.message }, { status: auth.status });
     }
     try {
-        await connectDB();
+        const db = await connectDB();
         const { searchParams } = new URL(req.url);
         const id = searchParams.get('id');
 
@@ -114,11 +117,11 @@ export async function DELETE(req) {
             return NextResponse.json({ success: false, message: "ID is required" }, { status: 400 });
         }
 
-        if (!/^[0-9a-fA-F]{24}$/.test(id)) {
+        if (!isValidId(id)) {
             return NextResponse.json({ success: false, message: "Invalid Coupon ID format" }, { status: 400 });
         }
 
-        await Coupon.deleteOne({ _id: id });
+        await db.delete(coupons).where(eq(coupons.id, id));
 
         return NextResponse.json({ success: true, message: "Coupon deleted successfully" }, { status: 200 });
     } catch (error) {

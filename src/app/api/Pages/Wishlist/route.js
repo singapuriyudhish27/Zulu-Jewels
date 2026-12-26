@@ -1,9 +1,8 @@
 import { NextResponse } from "next/server";
+import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import { connectDB } from "@/lib/db";
-import UserLike from "@/lib/models/UserLike";
-import Product from "@/lib/models/Product";
-import ProductVariant from "@/lib/models/ProductVariant";
-import ProductImage from "@/lib/models/ProductImage";
+import { userLikes, products, productVariants, productImages } from "@/db/schema";
+import { isValidId } from "@/lib/validators";
 import { cookies } from "next/headers";
 import jwt from "jsonwebtoken";
 
@@ -12,96 +11,84 @@ async function getUserIdFromCookie() {
         const cookieStore = await cookies();
         const cookie = cookieStore.get("zulu_jewels")?.value || cookieStore.get("zulu_jewels_admin")?.value;
         if (!cookie) return null;
-        const decoded = jwt.verify(cookie, process.env.JWT_SECRET);
-        return decoded;
-    } catch (error) {
+        return jwt.verify(cookie, process.env.JWT_SECRET);
+    } catch {
         return null;
     }
 }
 
-//Fetch Logged In User's WishList
 export async function GET() {
     try {
         const user = await getUserIdFromCookie();
 
         if (!user) {
-            return NextResponse.json({
-                success: false,
-                message: "Unauthorized"
-            }, { status: 401 });
+            return NextResponse.json({ success: false, message: "Unauthorized" }, { status: 401 });
         }
 
         const userId = user.userId;
         const email = user.email;
 
-        //If Admin Login
         if (user.role === 'admin') {
-            const role = "Admin";
-            const userEmail = email;            
-            return NextResponse.json({user: userEmail, role}, {status: 200 });
+            return NextResponse.json({ user: email, role: "Admin" }, { status: 200 });
         }
 
-        //Database Connection
-        await connectDB();
+        const db = await connectDB();
         const role = "User";
 
-        const likes = await UserLike.find({ user_id: userId }).sort({ created_at: -1 }).lean();
+        const likes = await db
+            .select()
+            .from(userLikes)
+            .where(eq(userLikes.user_id, userId))
+            .orderBy(desc(userLikes.created_at));
 
+        const productIds = [...new Set(likes.map((l) => l.product_id).filter(Boolean))];
+        const variantIds = [...new Set(likes.map((l) => l.variant_id).filter(Boolean))];
 
-        const productIds = likes.map(l => l.product_id);
-        const variantIds = likes.map(l => l.variant_id).filter(Boolean);
-
-        // Fetch products, variants, and images in bulk
-        const [products, variants, images] = await Promise.all([
-            Product.find({ _id: { $in: productIds } }).lean(),
-            ProductVariant.find({ _id: { $in: variantIds } }).lean(),
-            ProductImage.find({ product_id: { $in: productIds } }).lean()
+        const [productRows, variantRows, imageRows] = await Promise.all([
+            productIds.length > 0 ? db.select().from(products).where(inArray(products.id, productIds)) : [],
+            variantIds.length > 0 ? db.select().from(productVariants).where(inArray(productVariants.id, variantIds)) : [],
+            productIds.length > 0 ? db.select().from(productImages).where(inArray(productImages.product_id, productIds)) : [],
         ]);
 
-        // Map to O(1) lookups
-        const productMap = Object.fromEntries(products.map(p => [p._id.toString(), p]));
-        const variantMap = Object.fromEntries(variants.map(v => [v._id.toString(), v]));
-        
+        const productMap = Object.fromEntries(productRows.map((p) => [p.id, p]));
+        const variantMap = Object.fromEntries(variantRows.map((v) => [v.id, v]));
+
         const imagesMap = {};
-        for (const img of images) {
-            const pid = img.product_id.toString();
-            if (!imagesMap[pid]) {
-                imagesMap[pid] = [];
-            }
-            imagesMap[pid].push(img);
+        for (const img of imageRows) {
+            if (!imagesMap[img.product_id]) imagesMap[img.product_id] = [];
+            imagesMap[img.product_id].push(img);
         }
 
         const data = [];
         for (const like of likes) {
-            const product = productMap[like.product_id.toString()];
+            const product = productMap[like.product_id];
             if (!product) continue;
 
             let price = product.price;
             let variantMaterial = null;
 
             if (like.variant_id) {
-                const variant = variantMap[like.variant_id.toString()];
+                const variant = variantMap[like.variant_id];
                 if (variant) {
                     price = variant.price || product.price;
                     variantMaterial = variant.material;
                 }
             }
 
-            // Find best image
-            const prodImages = imagesMap[product._id.toString()] || [];
+            const prodImages = imagesMap[product.id] || [];
             let image = null;
             if (like.variant_id) {
-                image = prodImages.find(img => img.variant_id?.toString() === like.variant_id.toString()) ||
-                        prodImages.find(img => !img.variant_id);
+                image = prodImages.find((img) => img.variant_id === like.variant_id) ||
+                        prodImages.find((img) => !img.variant_id);
             } else {
-                image = prodImages.find(img => !img.variant_id);
+                image = prodImages.find((img) => !img.variant_id);
             }
             if (!image && prodImages.length > 0) {
-                image = prodImages.find(img => img.is_primary) || prodImages[0];
+                image = prodImages.find((img) => img.is_primary) || prodImages[0];
             }
 
             data.push({
-                wishlist_id: like._id,
+                wishlist_id: like.id,
                 user_id: like.user_id,
                 product_id: like.product_id,
                 variant_id: like.variant_id,
@@ -122,50 +109,67 @@ export async function GET() {
         }, { status: 200 });
     } catch (error) {
         console.error("Error Getting WhishList Data:", error);
-        return NextResponse.json({message: "Error In Backend API Call"}, { status: 500 });
+        return NextResponse.json({ message: "Error In Backend API Call" }, { status: 500 });
     }
 }
 
-//Add New Product To User's WhishList
 export async function POST(req) {
     try {
         const user = await getUserIdFromCookie();
 
         if (!user) {
-            return NextResponse.json({
-                success: false,
-                message: "Unauthorized"
-            }, { status: 401 });
+            return NextResponse.json({ success: false, message: "Unauthorized" }, { status: 401 });
         }
 
-        const {product_id, variant_id, is_custom = false} = await req.json();
+        const { product_id, variant_id, is_custom = false } = await req.json();
 
         if (!product_id) {
-            return NextResponse.json({
-                success: false,
-                message: "product_id is required"
-            }, { status: 400 });
+            return NextResponse.json({ success: false, message: "product_id is required" }, { status: 400 });
         }
 
-        const OBJECT_ID_RE = /^[0-9a-fA-F]{24}$/;
-        if (!OBJECT_ID_RE.test(product_id)) {
+        if (!isValidId(product_id)) {
             return NextResponse.json({ success: false, message: "Invalid product ID format" }, { status: 400 });
         }
-        if (variant_id && !OBJECT_ID_RE.test(variant_id)) {
+        if (variant_id && !isValidId(variant_id)) {
             return NextResponse.json({ success: false, message: "Invalid variant ID format" }, { status: 400 });
         }
 
-        //Database Connection
-        await connectDB();
-
+        const normalizedVariantId = variant_id || null;
+        const db = await connectDB();
         const userId = user.userId;
 
-        await UserLike.findOneAndUpdate(
-            { user_id: userId, product_id, variant_id: variant_id || null },
-            { user_id: userId, product_id, variant_id: variant_id || null, is_custom },
-            { upsert: true, new: true }
-        );
+        const variantMatch = normalizedVariantId
+            ? eq(userLikes.variant_id, normalizedVariantId)
+            : isNull(userLikes.variant_id);
 
+        const [existing] = await db
+            .select({ id: userLikes.id })
+            .from(userLikes)
+            .where(
+                and(
+                    eq(userLikes.user_id, userId),
+                    eq(userLikes.product_id, product_id),
+                    variantMatch
+                )
+            )
+            .limit(1);
+
+        if (existing) {
+            await db
+                .update(userLikes)
+                .set({ is_custom: Boolean(is_custom) })
+                .where(eq(userLikes.id, existing.id));
+        } else {
+            await db
+                .insert(userLikes)
+                .values({
+                    user_id: userId,
+                    product_id,
+                    variant_id: normalizedVariantId,
+                    is_custom: Boolean(is_custom),
+                })
+                .onConflictDoNothing();
+        }
 
         return NextResponse.json({
             success: true,
@@ -173,52 +177,51 @@ export async function POST(req) {
         }, { status: 201 });
     } catch (error) {
         console.error("Error Adding WhishList Data:", error);
-        return NextResponse.json({message: "Error In Backend API Call"}, { status: 500 });
+        return NextResponse.json({ message: "Error In Backend API Call" }, { status: 500 });
     }
 }
 
-//Remove Product from User's WhishList
 export async function DELETE(req) {
     try {
         const user = await getUserIdFromCookie();
 
         if (!user) {
-            return NextResponse.json({
-                success: false,
-                message: "Unauthorized"
-            }, { status: 401 });
+            return NextResponse.json({ success: false, message: "Unauthorized" }, { status: 401 });
         }
 
-        const {product_id, variant_id} = await req.json();
+        const { product_id, variant_id } = await req.json();
 
         if (!product_id) {
-            return NextResponse.json({
-                success: false,
-                message: "product_id is required"
-            }, { status: 400 });
+            return NextResponse.json({ success: false, message: "product_id is required" }, { status: 400 });
         }
 
-        const OBJECT_ID_RE = /^[0-9a-fA-F]{24}$/;
-        if (!OBJECT_ID_RE.test(product_id)) {
+        if (!isValidId(product_id)) {
             return NextResponse.json({ success: false, message: "Invalid product ID format" }, { status: 400 });
         }
-        if (variant_id && !OBJECT_ID_RE.test(variant_id)) {
+        if (variant_id && !isValidId(variant_id)) {
             return NextResponse.json({ success: false, message: "Invalid variant ID format" }, { status: 400 });
         }
 
-        //Database Connection
-        await connectDB();
-
+        const normalizedVariantId = variant_id || null;
+        const db = await connectDB();
         const userId = user.userId;
 
-        const result = await UserLike.deleteOne({
-            user_id: userId,
-            product_id,
-            variant_id: variant_id || null
-        });
+        const variantMatch = normalizedVariantId
+            ? eq(userLikes.variant_id, normalizedVariantId)
+            : isNull(userLikes.variant_id);
 
+        const deleted = await db
+            .delete(userLikes)
+            .where(
+                and(
+                    eq(userLikes.user_id, userId),
+                    eq(userLikes.product_id, product_id),
+                    variantMatch
+                )
+            )
+            .returning({ id: userLikes.id });
 
-        if (result.deletedCount === 0) {
+        if (deleted.length === 0) {
             return NextResponse.json(
                 { success: false, message: "Item not found in wishlist" },
                 { status: 404 }
@@ -231,6 +234,6 @@ export async function DELETE(req) {
         }, { status: 201 });
     } catch (error) {
         console.error("Error Removing Wishlist Data:", error);
-        return NextResponse.json({message: "Error In Backend API Call"}, { status: 500 });
+        return NextResponse.json({ message: "Error In Backend API Call" }, { status: 500 });
     }
 }

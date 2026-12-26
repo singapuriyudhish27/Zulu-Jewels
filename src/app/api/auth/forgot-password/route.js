@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
+import { eq } from "drizzle-orm";
 import { connectDB } from "@/lib/db";
-import User from "@/lib/models/User";
+import { users } from "@/db/schema";
 import jwt from "jsonwebtoken";
 import { rateLimit } from "@/lib/rateLimit";
 import { getTransporter } from "@/lib/email/mailer";
@@ -24,13 +25,14 @@ export async function POST(req) {
             return NextResponse.json({ message: "Invalid email format" }, { status: 400 });
         }
 
-        //DB Connection
-        await connectDB();
+        const db = await connectDB();
 
-        //Check User Exists Or Not
-        const user = await User.findOne({ email: normalizedEmail });
+        const [user] = await db
+            .select()
+            .from(users)
+            .where(eq(users.email, normalizedEmail))
+            .limit(1);
 
-        // Generic response to prevent user enumeration
         const genericResponse = NextResponse.json(
             { message: "If an account is associated with this email, a password reset link has been sent." },
             { status: 200 }
@@ -40,8 +42,6 @@ export async function POST(req) {
             return genericResponse;
         }
 
-        // Generate dynamic secure JWT token using JWT_SECRET + user's current password hash.
-        // This ensures the token is automatically invalidated once the password changes.
         const tokenSecret = process.env.JWT_SECRET + user.password_hash;
         const resetToken = jwt.sign(
             { email: user.email },
@@ -52,7 +52,6 @@ export async function POST(req) {
         const baseUrl = process.env.BASE_URL || 'http://localhost:3000';
         const resetUrl = `${baseUrl}/auth/reset-password?token=${resetToken}&email=${encodeURIComponent(user.email)}`;
 
-        //Send An Email
         const transporter = getTransporter();
 
         const mailOptions = {
