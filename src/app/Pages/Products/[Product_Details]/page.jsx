@@ -1,21 +1,17 @@
 import { Suspense } from 'react';
+import { and, eq } from 'drizzle-orm';
 import ProductDetailsClient from './ProductDetailsClient';
 import { connectDB } from '@/lib/db';
-import Product from '@/lib/models/Product';
-import ProductImage from '@/lib/models/ProductImage';
-import Category from '@/lib/models/Category';
+import { products, productImages } from '@/db/schema';
+import { isValidId } from '@/lib/validators';
 import PageLoader from '@/components/common/PageLoader';
 
 const BASE_URL = process.env.NEXT_PUBLIC_BASE_URL || 'https://www.zulujewels.com';
 
-/**
- * Server-side metadata generation for SEO — runs at request time so crawlers
- * always get accurate title, description, and Open Graph image.
- */
 export async function generateMetadata({ params }) {
   const { Product_Details: id } = await params;
 
-  if (!id || !/^[0-9a-fA-F]{24}$/.test(id)) {
+  if (!isValidId(id)) {
     return {
       title: 'Product Not Found | Zulu Jewels',
       description: 'The requested product could not be found.',
@@ -23,11 +19,20 @@ export async function generateMetadata({ params }) {
   }
 
   try {
-    await connectDB();
-    const [product, category] = await Promise.all([
-      Product.findById(id).select('name description price material category_id is_active is_deleted').lean(),
-      null // resolved below
-    ]);
+    const db = await connectDB();
+    const [product] = await db
+      .select({
+        name: products.name,
+        description: products.description,
+        price: products.price,
+        material: products.material,
+        category_id: products.category_id,
+        is_active: products.is_active,
+        is_deleted: products.is_deleted,
+      })
+      .from(products)
+      .where(eq(products.id, id))
+      .limit(1);
 
     if (!product || product.is_deleted || !product.is_active) {
       return {
@@ -36,13 +41,11 @@ export async function generateMetadata({ params }) {
       };
     }
 
-    const cat = product.category_id
-      ? await Category.findById(product.category_id).select('name').lean()
-      : null;
-
-    const primaryImage = await ProductImage.findOne({ product_id: id, is_primary: true })
-      .select('media_url')
-      .lean();
+    const [primaryImage] = await db
+      .select({ media_url: productImages.media_url })
+      .from(productImages)
+      .where(and(eq(productImages.product_id, id), eq(productImages.is_primary, true)))
+      .limit(1);
 
     const ogImage = primaryImage?.media_url || `${BASE_URL}/og-default.jpg`;
     const title = `${product.name} | Zulu Jewels`;
@@ -83,12 +86,7 @@ export async function generateMetadata({ params }) {
   }
 }
 
-/**
- * Next.js App Router page entry point.
- * This is a Server Component — it renders no interactive state itself.
- * All interactivity is handled by ProductDetailsClient ('use client').
- */
-export default function ProductDetailsPage({ params, searchParams }) {
+export default function ProductDetailsPage() {
   return (
     <Suspense fallback={<PageLoader label="Preparing your jewellery" />}>
       <ProductDetailsClient />

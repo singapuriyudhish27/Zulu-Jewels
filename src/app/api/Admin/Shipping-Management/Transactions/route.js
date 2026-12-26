@@ -1,9 +1,10 @@
 import { NextResponse } from "next/server";
+import { eq } from "drizzle-orm";
 import { connectDB } from "@/lib/db";
-import Transaction from "@/lib/models/Transaction";
+import { transactions } from "@/db/schema";
 import { verifyAdminFromRequest } from "@/lib/adminAuth";
+import { isValidId } from "@/lib/validators";
 
-// Download Receipt - Get Transaction Details by ID
 export async function GET(request) {
     const auth = await verifyAdminFromRequest(request);
     if (!auth.ok) {
@@ -13,29 +14,31 @@ export async function GET(request) {
         const { searchParams } = new URL(request.url);
         const id = searchParams.get("id");
 
-        if (!id) {
-            return NextResponse.json({ success: false, message: "Transaction ID is required" }, { status: 400 });
+        if (!id || !isValidId(id)) {
+            return NextResponse.json({ success: false, message: "Valid Transaction ID is required" }, { status: 400 });
         }
 
-        await connectDB();
-        const transaction = await Transaction.findById(id);
+        const db = await connectDB();
+        const [transaction] = await db
+            .select()
+            .from(transactions)
+            .where(eq(transactions.id, id))
+            .limit(1);
 
         if (!transaction) {
             return NextResponse.json({ success: false, message: "Transaction not found" }, { status: 404 });
         }
 
-        // Ensure the transaction is eligible for a receipt (e.g., Completed/Success)
         if (transaction.status !== "Completed" && transaction.status !== "Success") {
             return NextResponse.json({ success: false, message: "Receipt available only for completed transactions" }, { status: 400 });
         }
 
-        // Generate a text-based receipt content
         const receiptContent = `
 ========================================
            ZULU JEWELS RECEIPT
 ========================================
 
-Transaction ID : TXN${transaction._id.toString().slice(-3).toUpperCase()}
+Transaction ID : TXN${transaction.id.toString().slice(-3).toUpperCase()}
 Date           : ${new Date(transaction.created_at).toLocaleString()}
 Status         : ${transaction.status}
 
@@ -54,10 +57,9 @@ For support, contact: support@zulujewels.com
         return new NextResponse(receiptContent, {
             headers: {
                 "Content-Type": "text/plain",
-                "Content-Disposition": `attachment; filename="receipt_${transaction._id}.txt"`,
+                "Content-Disposition": `attachment; filename="receipt_${transaction.id}.txt"`,
             },
         });
-
     } catch (error) {
         console.error("Error Fetching Transaction Receipt:", error);
         return NextResponse.json({ success: false, message: "Error generating receipt" }, { status: 500 });

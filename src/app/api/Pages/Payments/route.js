@@ -1,11 +1,11 @@
 import { NextResponse } from "next/server";
 import { connectDB } from "@/lib/db";
-import PaymentOption from "@/lib/models/PaymentOption";
+import { paymentOptions } from "@/db/schema";
 
-export async function GET(request) {
+export async function GET() {
     try {
-        await connectDB();
-        const rows = await PaymentOption.find();
+        const db = await connectDB();
+        const rows = await db.select().from(paymentOptions);
         return NextResponse.json(rows);
     } catch (error) {
         console.error("Error fetching payments:", error);

@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
+import { eq } from "drizzle-orm";
 import { connectDB } from "@/lib/db";
-import User from "@/lib/models/User";
+import { users } from "@/db/schema";
 import jwt from "jsonwebtoken";
 import { validateAdminSlug } from "@/lib/adminSecurity";
 import { rateLimit } from "@/lib/rateLimit";
@@ -29,23 +30,31 @@ export async function POST(req) {
             return NextResponse.json({ message: "Password exceeds maximum allowed length" }, { status: 400 });
         }
 
-        //Get Connection
-        await connectDB();
-        
-        //User Existence Check (case-insensitive lookup)
-        const user = await User.findOne({ email: email.toLowerCase() }).select('firstName lastName email phone password_hash role');
+        const db = await connectDB();
+
+        const [user] = await db
+            .select({
+                id: users.id,
+                firstName: users.firstName,
+                lastName: users.lastName,
+                email: users.email,
+                phone: users.phone,
+                password_hash: users.password_hash,
+                role: users.role,
+            })
+            .from(users)
+            .where(eq(users.email, email.toLowerCase()))
+            .limit(1);
 
         if (!user) {
             return NextResponse.json({ message: "Invalid email or password" }, { status: 401 });
         }
 
-        //Password Verification
         const isPasswordValid = await bcrypt.compare(password, user.password_hash);
         if (!isPasswordValid) {
             return NextResponse.json({ message: "Invalid email or password" }, { status: 401 });
         }
 
-        //If Admin Login
         if (user.role && user.role.toLowerCase() === 'admin') {
             const slugValid = await validateAdminSlug(portalSlug);
             if (!slugValid) {
@@ -55,14 +64,14 @@ export async function POST(req) {
                 );
             }
             const token = jwt.sign(
-                { userId: user._id, email: user.email, role: "admin", portalSlug: portalSlug },
+                { userId: user.id, email: user.email, role: "admin", portalSlug: portalSlug },
                 process.env.JWT_SECRET,
                 { expiresIn: "7d" }
             );
-            const response = NextResponse.json({ 
-                message: "Admin login successful", 
+            const response = NextResponse.json({
+                message: "Admin login successful",
                 user: {
-                    id: user._id,
+                    id: user.id,
                     firstName: user.firstName,
                     lastName: user.lastName,
                     email: user.email,
@@ -72,23 +81,22 @@ export async function POST(req) {
             response.cookies.set("zulu_jewels_admin", token, {
                 httpOnly: true,
                 secure: process.env.NODE_ENV !== "development",
-                maxAge: 7 * 24 * 60 * 60, // 7 days,
+                maxAge: 7 * 24 * 60 * 60,
                 sameSite: 'strict'
             });
             return response;
         }
 
-        //Generate JWT Token
         const token = jwt.sign(
-            { userId: user._id, email: user.email, role: user.role },
+            { userId: user.id, email: user.email, role: user.role },
             process.env.JWT_SECRET,
             { expiresIn: "7d" }
         );
 
-        //Set Cookie
-        const response = NextResponse.json({message: "Login successful", 
+        const response = NextResponse.json({
+            message: "Login successful",
             user: {
-                id: user._id,
+                id: user.id,
                 firstName: user.firstName,
                 lastName: user.lastName,
                 email: user.email,
@@ -99,7 +107,7 @@ export async function POST(req) {
         response.cookies.set("zulu_jewels", token, {
             httpOnly: true,
             secure: process.env.NODE_ENV !== "development",
-            maxAge: 7 * 24 * 60 * 60, // 7 days,
+            maxAge: 7 * 24 * 60 * 60,
             sameSite: 'strict'
         });
 

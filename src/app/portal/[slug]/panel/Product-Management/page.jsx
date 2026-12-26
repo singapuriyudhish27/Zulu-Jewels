@@ -53,6 +53,8 @@ export default function ProductManagementPage() {
   const [filterGender, setFilterGender] = useState("all");
   const [showAddProduct, setShowAddProduct] = useState(false);
   const [showAddCategory, setShowAddCategory] = useState(false);
+  const [showSearch, setShowSearch] = useState(false);
+  const [seach, setSearch] = useState('');
 
   // Form states for Add/Edit Product
   const [productForm, setProductForm] = useState({
@@ -911,7 +913,29 @@ export default function ProductManagementPage() {
                 <option value="Men">Men</option>
                 <option value="Women">Women</option>
               </select>
+              {/* Search Bar */}
+              <button onClick={() => setShowSearch(!showSearch)}>
+                {showSearch ? <X size={20} /> : <Search size={20} />}
+              </button>
             </div>
+
+            {/* Search */}
+            {showSearch && (
+              <div>
+                <input  className="flex-1 border-0 outline-0" type="text" placeholder="search"
+                  value={seach}
+                  onChange={e => setSearch(e.target.value)}
+                  onKeyDown={e => {
+                    if(e.key === "Enter") {
+                      let filter = [...products];
+                      filter.filter(product.name.toLowerCase());
+                      setShowSearch(false);
+                    }
+                    if(e.key === "Escape") setShowSearch(flase);
+                  }} />
+                  <Search size={20} />
+              </div>
+            )}
             <table className="data-table">
               <thead>
                 <tr><th>Product</th><th>Category</th><th>Material</th><th>Gender</th><th>Price</th><th>Stock</th><th>Status</th><th>Actions</th></tr>

@@ -1,35 +1,57 @@
 import HomePageClient from './HomePageClient';
+import { desc, eq, inArray } from "drizzle-orm";
 import { connectDB } from "@/lib/db";
-import Category from "@/lib/models/Category";
-import Product from "@/lib/models/Product";
-import ProductImage from "@/lib/models/ProductImage";
+import { categories, products, productImages } from "@/db/schema";
 
 export const revalidate = 300; // 5 minutes cache
 
 async function getHomePageData() {
   try {
-    await connectDB();
-    const categories = await Category.find()
-      .select('_id name image_url')
-      .lean();
+    const db = await connectDB();
+    const catRows = await db
+      .select({
+        id: categories.id,
+        name: categories.name,
+        image_url: categories.image_url,
+      })
+      .from(categories);
 
-    const allProducts = await Product.find({ is_deleted: false })
-      .select('_id name description price is_active created_at category_id')
-      .sort({ _id: -1 })
-      .limit(700) // generous cap; each category will be sliced to 10 below
-      .lean();
-    const productIds = allProducts.map(p => p._id);
+    const allProducts = await db
+      .select({
+        id: products.id,
+        name: products.name,
+        description: products.description,
+        price: products.price,
+        is_active: products.is_active,
+        created_at: products.created_at,
+        category_id: products.category_id,
+      })
+      .from(products)
+      .where(eq(products.is_deleted, false))
+      .orderBy(desc(products.created_at))
+      .limit(700);
 
-    const allImages = await ProductImage.find({ product_id: { $in: productIds } })
-      .select('_id product_id media_url is_primary is_hover')
-      .lean();
+    const productIds = allProducts.map((p) => p.id);
+
+    const allImages = productIds.length > 0
+      ? await db
+          .select({
+            id: productImages.id,
+            product_id: productImages.product_id,
+            media_url: productImages.media_url,
+            is_primary: productImages.is_primary,
+            is_hover: productImages.is_hover,
+          })
+          .from(productImages)
+          .where(inArray(productImages.product_id, productIds))
+      : [];
+
     const imagesMap = {};
     for (const img of allImages) {
-      const pid = img.product_id.toString();
-      if (!imagesMap[pid]) {
-        imagesMap[pid] = [];
+      if (!imagesMap[img.product_id]) {
+        imagesMap[img.product_id] = [];
       }
-      imagesMap[pid].push(img);
+      imagesMap[img.product_id].push(img);
     }
 
     for (const pid in imagesMap) {
@@ -39,21 +61,20 @@ async function getHomePageData() {
     const productsMap = {};
     for (const p of allProducts) {
       if (!p.category_id) continue;
-      const cid = p.category_id.toString();
-      if (!productsMap[cid]) {
-        productsMap[cid] = [];
+      if (!productsMap[p.category_id]) {
+        productsMap[p.category_id] = [];
       }
 
-      const images = imagesMap[p._id.toString()] || [];
-      productsMap[cid].push({
-        id: p._id.toString(),
+      const images = imagesMap[p.id] || [];
+      productsMap[p.category_id].push({
+        id: p.id,
         name: p.name,
         description: p.description,
         price: p.price,
         is_active: p.is_active,
-        created_at: p.created_at?.toISOString() || null,
-        images: images.map(img => ({
-          id: img._id.toString(),
+        created_at: p.created_at ? new Date(p.created_at).toISOString() : null,
+        images: images.map((img) => ({
+          id: img.id,
           image_url: img.media_url,
           is_primary: Boolean(img.is_primary),
           is_hover: Boolean(img.is_hover),
@@ -71,16 +92,17 @@ async function getHomePageData() {
       "Anklets": "Anklets"
     };
 
-    const formattedSections = categories.map(cat => ({
-      id: cat._id.toString(),
-      title: mapping[cat.name] || cat.name,
-      name: cat.name,
-      // Slice to latest 10 per category — already sorted newest-first by _id: -1
-      products: (productsMap[cat._id.toString()] || []).slice(0, 10)
-    })).filter(section => section.products.length > 0);
+    const formattedSections = catRows
+      .map((cat) => ({
+        id: cat.id,
+        title: mapping[cat.name] || cat.name,
+        name: cat.name,
+        products: (productsMap[cat.id] || []).slice(0, 10)
+      }))
+      .filter((section) => section.products.length > 0);
 
-    const dbCollections = categories.map(cat => ({
-      id: cat._id.toString(),
+    const dbCollections = catRows.map((cat) => ({
+      id: cat.id,
       name: cat.name,
       img: cat.image_url || "/Home Page/Most Loved Pieces/Frame 122.png"
     }));
@@ -109,9 +131,9 @@ export default async function HomePage() {
   const { sections, collections } = await getHomePageData();
 
   return (
-    <HomePageClient 
-      initialSections={sections} 
-      initialCollections={collections} 
+    <HomePageClient
+      initialSections={sections}
+      initialCollections={collections}
     />
   );
 }

@@ -1,19 +1,36 @@
 import crypto from 'crypto';
+import { eq } from 'drizzle-orm';
 import { connectDB } from '@/lib/db';
-import AdminSecurity from '@/lib/models/AdminSecurity';
+import { adminSecurity } from '@/db/schema';
 
 export function generateAdminSlug() {
   return crypto.randomBytes(16).toString('base64url');
 }
 
 export async function getCurrentAdminSlug() {
-  await connectDB();
-  let record = await AdminSecurity.findOne();
+  const db = await connectDB();
+  const [record] = await db
+    .select()
+    .from(adminSecurity)
+    .where(eq(adminSecurity.id, 1))
+    .limit(1);
 
   if (!record) {
     const slug = generateAdminSlug();
-    record = await AdminSecurity.create({ route_slug: slug });
-    return slug;
+    const [inserted] = await db
+      .insert(adminSecurity)
+      .values({ id: 1, route_slug: slug })
+      .onConflictDoNothing({ target: adminSecurity.id })
+      .returning();
+
+    if (inserted) return inserted.route_slug;
+
+    const [existing] = await db
+      .select()
+      .from(adminSecurity)
+      .where(eq(adminSecurity.id, 1))
+      .limit(1);
+    return existing.route_slug;
   }
 
   return record.route_slug;
@@ -26,19 +43,26 @@ export async function validateAdminSlug(slug) {
 }
 
 export async function rotateAdminSlug() {
-  await connectDB();
+  const db = await connectDB();
   const newSlug = generateAdminSlug();
+  const now = new Date();
 
-  const existing = await AdminSecurity.findOne();
-
-  if (!existing) {
-    await AdminSecurity.create({ route_slug: newSlug });
-  } else {
-    await AdminSecurity.findOneAndUpdate({}, {
+  await db
+    .insert(adminSecurity)
+    .values({
+      id: 1,
       route_slug: newSlug,
-      rotated_at: new Date()
+      rotated_at: now,
+      updated_at: now,
+    })
+    .onConflictDoUpdate({
+      target: adminSecurity.id,
+      set: {
+        route_slug: newSlug,
+        rotated_at: now,
+        updated_at: now,
+      },
     });
-  }
 
   return newSlug;
 }

@@ -1,6 +1,6 @@
 # Zulu Jewels 💎
 
-A luxury diamond and fine jewellery e-commerce platform built with Next.js 15 (App Router), MongoDB (Mongoose), dual payment gateways (Razorpay + Stripe), international multi-currency pricing, automated transactional emails with PDF invoices, and an obfuscated rotating-slug administrative portal.
+A luxury diamond and fine jewellery e-commerce platform built with Next.js 15 (App Router), PostgreSQL (Drizzle ORM), dual payment gateways (Razorpay + Stripe), international multi-currency pricing, automated transactional emails with PDF invoices, and an obfuscated rotating-slug administrative portal.
 
 ---
 
@@ -40,7 +40,7 @@ Behind the storefront sits a protected admin management panel featuring dashboar
   - Storewide complimentary shipping policy.
   - Guarantees parity between cart calculations, "Buy Now" flow, Razorpay orders, and Stripe payment intents.
 - **Dynamic Currency Localization**: Automatically detects client country via IP geolocation and translates INR catalogue pricing into local currencies (USD, EUR, GBP, AED, SGD, CAD, AUD, etc.).
-- **Rotating-Slug Admin Security**: The admin portal URL is obfuscated behind a cryptographically randomized slug (`/portal/[slug]`) stored in MongoDB and rotated periodically or on-demand to prevent automated scanning or unauthorized URL discovery.
+- **Rotating-Slug Admin Security**: The admin portal URL is obfuscated behind a cryptographically randomized slug (`/portal/[slug]`) stored in PostgreSQL and rotated periodically or on-demand to prevent automated scanning or unauthorized URL discovery.
 - **Transactional Emails & PDF Invoices**: Automatically sends HTML order confirmation, shipping, and delivery notification emails via Nodemailer with attached PDF invoices generated dynamically using `@react-pdf/renderer`.
 - **Media Asset Storage**: Direct image and media management with Cloudinary.
 - **Interactive Maps**: Google Maps integration for store locator, showroom visit bookings, and delivery address geocoding.
@@ -55,7 +55,7 @@ Behind the storefront sits a protected admin management panel featuring dashboar
 | **UI Library** | [React 19](https://react.dev/) / React DOM |
 | **Styling** | Vanilla CSS + Tailwind CSS v4 |
 | **Icons** | [Lucide React](https://lucide.dev/) |
-| **Database & ODM** | [MongoDB](https://www.mongodb.com/) with [Mongoose 8+](https://mongoosejs.com/) |
+| **Database & ORM** | [PostgreSQL](https://www.postgresql.org/) (13+) with [Drizzle ORM](https://orm.drizzle.team/) & `pg` |
 | **Authentication** | Custom JWT authentication with HTTP-only session cookies |
 | **Payment Gateways** | [Razorpay](https://razorpay.com/) (SDK `razorpay`) + [Stripe](https://stripe.com/) (`stripe`, `@stripe/stripe-js`, `@stripe/react-stripe-js`) |
 | **PDF Generation** | [@react-pdf/renderer](https://react-pdf.org/) |
@@ -122,7 +122,10 @@ NODE_ENV=development                       # 'development' or 'production'
 BASE_URL=http://localhost:3000             # Canonical URL of the application
 
 # ── Database ──────────────────────────────────────────────────────────────────
-MONGODB_URI=mongodb://localhost:27017/zulu_jewels # MongoDB connection string
+DATABASE_URL=postgresql://postgres:postgres@localhost:5432/zulu_jewels # PostgreSQL connection string
+# Optional: set DATABASE_SSL=true for managed Postgres requiring TLS
+# Optional (needed only when running scripts/migrate-mongo-to-pg.js):
+# MONGODB_URI=mongodb://localhost:27017/zulu_jewels
 
 # ── Security & Authentication ─────────────────────────────────────────────────
 JWT_SECRET=your_super_secret_jwt_key      # Secret key used for signing session JWT tokens
@@ -130,6 +133,7 @@ JWT_SECRET=your_super_secret_jwt_key      # Secret key used for signing session 
 # ── Razorpay Payment Gateway ──────────────────────────────────────────────────
 RAZORPAY_KEY_ID=rzp_test_xxxxxx            # Razorpay API Key ID (Server-side)
 RAZORPAY_KEY_SECRET=xxxxxx                 # Razorpay API Key Secret (Server-side)
+RAZORPAY_WEBHOOK_SECRET=xxxxxx             # Razorpay Webhook Signing Secret
 NEXT_PUBLIC_RAZORPAY_KEY_ID=rzp_test_xxxxxx# Razorpay API Key ID (Client-side checkout)
 
 # ── Stripe Payment Gateway ────────────────────────────────────────────────────
@@ -160,7 +164,7 @@ NEXT_PUBLIC_GOOGLE_MAPS_API_KEY=AIzaSy...  # Google Maps JavaScript API Key (for
 
 - **Node.js**: v20.x or later
 - **npm**: v10.x or later
-- **MongoDB**: Local MongoDB daemon running on `mongodb://localhost:27017` or MongoDB Atlas URI
+- **PostgreSQL**: Local PostgreSQL 13+ instance (or CapRover PostgreSQL app / managed Postgres)
 
 ### Installation Steps
 
@@ -181,13 +185,19 @@ NEXT_PUBLIC_GOOGLE_MAPS_API_KEY=AIzaSy...  # Google Maps JavaScript API Key (for
    cp .env.example .env   # Or create .env as outlined above
    ```
 
-4. **Run development server**:
+4. **Apply Database Schema Migrations**:
+   ```bash
+   npm run db:migrate
+   ```
+   *(If migrating existing data from MongoDB, run `npm run db:migrate-from-mongo` once with both `MONGODB_URI` and `DATABASE_URL` configured, verify row counts, then uninstall `mongoose`.)*
+
+5. **Run development server**:
    ```bash
    npm run dev
    ```
    Open [http://localhost:3000](http://localhost:3000) in your browser.
 
-5. **Linting & Verification**:
+6. **Linting & Verification**:
    ```bash
    npm run lint
    npm run build
@@ -220,11 +230,11 @@ To protect administrative controls from automated credential stuffing, bot scrap
 
 1. **Obfuscated Path**: Instead of exposing `/admin`, the portal is mounted at `/portal/[slug]`.
 2. **Cryptographic Slugs**: Slugs are generated using `crypto.randomBytes(16).toString('base64url')` (22 URL-safe characters, offering 128-bit entropy).
-3. **Database Backed**: The active slug is persisted in the `AdminSecurity` collection in MongoDB.
+3. **Database Backed**: The active slug is persisted in the `admin_security` singleton table in PostgreSQL.
 4. **Validation & Rotation**:
    - `getCurrentAdminSlug()` retrieves or provisions the current active slug.
    - `validateAdminSlug(slug)` validates requested portal paths.
-   - `rotateAdminSlug()` updates the slug in MongoDB and records `rotated_at`.
+   - `rotateAdminSlug()` updates the slug in PostgreSQL and records `rotated_at`.
    - Access attempts to invalid slugs return 404 or redirect away.
 5. **Session Verification**: Even with a valid slug, the admin panel requires a signed JWT cookie (`zulu_jewels_admin` or `zulu_jewels`) with `role === 'admin'`.
 

@@ -1,10 +1,11 @@
 import { cookies } from "next/headers";
 import jwt from "jsonwebtoken";
 import { NextResponse } from "next/server";
+import { and, eq } from "drizzle-orm";
 import { connectDB } from "@/lib/db";
-import UserAddress from "@/lib/models/UserAddress";
+import { userAddresses } from "@/db/schema";
+import { isValidId } from "@/lib/validators";
 
-// Helper: verify token and return userId
 async function getUser() {
     const cookieStore = await cookies();
     const token = cookieStore.get("zulu_jewels")?.value;
@@ -16,7 +17,6 @@ async function getUser() {
     }
 }
 
-// POST /api/Pages/Profile/Addresses  -> Add a new address
 export async function POST(request) {
     try {
         const decoded = await getUser();
@@ -30,26 +30,33 @@ export async function POST(request) {
         if (address_line.trim().length > MAX_ADDRESS_LEN) {
             return NextResponse.json({ message: `Address must not exceed ${MAX_ADDRESS_LEN} characters` }, { status: 400 });
         }
-        await connectDB();
 
-        // If this address is being set as default, clear any existing default first
-        if (is_default) {
-            await UserAddress.updateMany(
-                { user_id: decoded.userId },
-                { is_default: false }
-            );
-        }
+        const db = await connectDB();
 
-        const newAddress = await UserAddress.create({
-            user_id: decoded.userId,
-            address_line: address_line.trim(),
-            is_default: is_default ? true : false
+        const newAddress = await db.transaction(async (tx) => {
+            if (is_default) {
+                await tx
+                    .update(userAddresses)
+                    .set({ is_default: false })
+                    .where(eq(userAddresses.user_id, decoded.userId));
+            }
+
+            const [inserted] = await tx
+                .insert(userAddresses)
+                .values({
+                    user_id: decoded.userId,
+                    address_line: address_line.trim(),
+                    is_default: Boolean(is_default),
+                })
+                .returning({ id: userAddresses.id });
+
+            return inserted;
         });
 
         return NextResponse.json({
             success: true,
             message: "Address saved successfully",
-            id: newAddress._id,
+            id: newAddress.id,
         }, { status: 201 });
     } catch (error) {
         console.error("Add Address API Error:", error);
@@ -57,30 +64,34 @@ export async function POST(request) {
     }
 }
 
-// PATCH /api/Pages/Profile/Addresses  -> Set an address as default
 export async function PATCH(request) {
     try {
         const decoded = await getUser();
         if (!decoded) return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
 
         const { id } = await request.json();
-        if (!id) return NextResponse.json({ message: "Address ID required" }, { status: 400 });
+        if (!id || !isValidId(id)) {
+            return NextResponse.json({ message: "Valid Address ID required" }, { status: 400 });
+        }
 
-        await connectDB();
+        const db = await connectDB();
 
-        // Clear old default
-        await UserAddress.updateMany(
-            { user_id: decoded.userId },
-            { is_default: false }
-        );
+        const updatedCount = await db.transaction(async (tx) => {
+            await tx
+                .update(userAddresses)
+                .set({ is_default: false })
+                .where(eq(userAddresses.user_id, decoded.userId));
 
-        // Set new default
-        const result = await UserAddress.updateOne(
-            { _id: id, user_id: decoded.userId },
-            { is_default: true }
-        );
+            const updated = await tx
+                .update(userAddresses)
+                .set({ is_default: true })
+                .where(and(eq(userAddresses.id, id), eq(userAddresses.user_id, decoded.userId)))
+                .returning({ id: userAddresses.id });
 
-        if (result.matchedCount === 0) {
+            return updated.length;
+        });
+
+        if (updatedCount === 0) {
             return NextResponse.json({ message: "Address not found" }, { status: 404 });
         }
 
@@ -91,19 +102,23 @@ export async function PATCH(request) {
     }
 }
 
-// DELETE /api/Pages/Profile/Addresses  -> Remove an address
 export async function DELETE(request) {
     try {
         const decoded = await getUser();
         if (!decoded) return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
 
         const { id } = await request.json();
-        if (!id) return NextResponse.json({ message: "Address ID required" }, { status: 400 });
+        if (!id || !isValidId(id)) {
+            return NextResponse.json({ message: "Valid Address ID required" }, { status: 400 });
+        }
 
-        await connectDB();
-        const result = await UserAddress.deleteOne({ _id: id, user_id: decoded.userId });
+        const db = await connectDB();
+        const deleted = await db
+            .delete(userAddresses)
+            .where(and(eq(userAddresses.id, id), eq(userAddresses.user_id, decoded.userId)))
+            .returning({ id: userAddresses.id });
 
-        if (result.deletedCount === 0) {
+        if (deleted.length === 0) {
             return NextResponse.json({ message: "Address not found" }, { status: 404 });
         }
 

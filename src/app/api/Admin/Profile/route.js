@@ -1,12 +1,13 @@
 import { NextResponse } from "next/server";
+import { and, eq, ne, or } from "drizzle-orm";
 import { connectDB } from "@/lib/db";
-import User from "@/lib/models/User";
+import { users } from "@/db/schema";
 import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
 import { cookies } from "next/headers";
 import { verifyAdminFromRequest } from "@/lib/adminAuth";
+import { isValidId } from "@/lib/validators";
 
-//Get the Logged-in Admin Profile
 export async function GET() {
     try {
         const cookieStore = await cookies();
@@ -16,7 +17,6 @@ export async function GET() {
             return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
         }
 
-        //Verify Token
         try {
             const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
@@ -24,23 +24,32 @@ export async function GET() {
                 return NextResponse.json({ message: "Forbidden: Admins only" }, { status: 403 });
             }
 
-            //DB Connection
-            await connectDB();
-            //Fetch logged-in admin user details
-            const adminUser = await User.findOne({ _id: decoded.userId, role: 'admin' })
-                .select('firstName lastName email phone role');
+            const db = await connectDB();
+            const [adminUser] = await db
+                .select({
+                    id: users.id,
+                    firstName: users.firstName,
+                    lastName: users.lastName,
+                    email: users.email,
+                    phone: users.phone,
+                    role: users.role,
+                })
+                .from(users)
+                .where(and(eq(users.id, decoded.userId), eq(users.role, 'admin')))
+                .limit(1);
+
             if (!adminUser) {
                 return NextResponse.json({ message: "Admin not found" }, { status: 404 });
             }
             return NextResponse.json({
-                id: adminUser._id,
+                id: adminUser.id,
                 firstName: adminUser.firstName,
                 lastName: adminUser.lastName,
                 email: adminUser.email,
                 phone: adminUser.phone,
                 role: adminUser.role
             });
-        } catch (err) {
+        } catch {
             return NextResponse.json({ message: "Error Getting Admin Profile" }, { status: 401 });
         }
     } catch (error) {
@@ -49,17 +58,15 @@ export async function GET() {
     }
 }
 
-//Add a New User
 export async function POST(request) {
     const auth = await verifyAdminFromRequest(request);
     if (!auth.ok) {
         return NextResponse.json({ message: auth.message }, { status: auth.status });
     }
     try {
-        //Get Request Body
         const body = await request.json();
         const role = 'admin';
-        const { firstName, lastName, email, phone, password} = body;
+        const { firstName, lastName, email, phone, password } = body;
 
         if (!firstName || !lastName || !email || !phone || !password) {
             return NextResponse.json({ message: "All fields are required" }, { status: 400 });
@@ -74,39 +81,39 @@ export async function POST(request) {
             return NextResponse.json({ message: "Admin password must be 12–72 characters" }, { status: 400 });
         }
 
-        //DB Connection
-        await connectDB();
+        const db = await connectDB();
 
-        //Check if User Already Exists
-        const existingUser = await User.findOne({
-            $or: [{ email }, { phone }]
-        });
+        const [existingUser] = await db
+            .select({ id: users.id })
+            .from(users)
+            .where(or(eq(users.email, email), eq(users.phone, phone)))
+            .limit(1);
 
         if (existingUser) {
             return NextResponse.json({ message: "User with this email or contact number already exists" }, { status: 409 });
         }
 
-        //Hash Password
         const hashedPassword = await bcrypt.hash(password, 12);
 
-        //Insert New User
-        const newUser = await User.create({
-            role,
-            firstName,
-            lastName,
-            email,
-            phone,
-            password_hash: hashedPassword
-        });
+        const [newUser] = await db
+            .insert(users)
+            .values({
+                role,
+                firstName,
+                lastName,
+                email,
+                phone,
+                password_hash: hashedPassword,
+            })
+            .returning({ id: users.id });
 
-        return NextResponse.json({ message: "User created successfully", userId: newUser._id }, { status: 201 });
+        return NextResponse.json({ message: "User created successfully", userId: newUser.id }, { status: 201 });
     } catch (error) {
         console.error("Error Creating User:", error);
         return NextResponse.json({ message: "Internal Server Error" }, { status: 500 });
     }
 }
 
-//Update an Existing User
 export async function PUT(request) {
     const auth = await verifyAdminFromRequest(request);
     if (!auth.ok) {
@@ -114,7 +121,6 @@ export async function PUT(request) {
     }
     try {
         const body = await request.json();
-        const role = 'admin';
         const { id, firstName, lastName, email, phone, password } = body;
         const targetId = id || auth.decoded.userId;
 
@@ -127,24 +133,23 @@ export async function PUT(request) {
             return NextResponse.json({ message: "Invalid email format" }, { status: 400 });
         }
 
-        if (targetId && !/^[0-9a-fA-F]{24}$/.test(targetId)) {
+        if (targetId && !isValidId(targetId)) {
             return NextResponse.json({ message: "Invalid User ID format" }, { status: 400 });
         }
 
-        await connectDB();
+        const db = await connectDB();
 
-        //Check if email or phone is already used by another user (excluding current user)
-        const existingUser = await User.findOne({
-            _id: { $ne: targetId },
-            $or: [{ email }, { phone }]
-        });
+        const [existingUser] = await db
+            .select({ id: users.id })
+            .from(users)
+            .where(and(ne(users.id, targetId), or(eq(users.email, email), eq(users.phone, phone))))
+            .limit(1);
 
         if (existingUser) {
             return NextResponse.json({ message: "Email or phone already in use by another user" }, { status: 409 });
         }
 
-        //If password is provided, hash it
-        const updateFields = { firstName, lastName, email, phone };
+        const updateFields = { firstName, lastName, email, phone, updated_at: new Date() };
         if (password) {
             if (password.length < 12 || password.length > 72) {
                 return NextResponse.json({ message: "Admin password must be 12–72 characters" }, { status: 400 });
@@ -152,9 +157,13 @@ export async function PUT(request) {
             updateFields.password_hash = await bcrypt.hash(password, 12);
         }
 
-        const result = await User.updateOne({ _id: targetId }, updateFields);
+        const updated = await db
+            .update(users)
+            .set(updateFields)
+            .where(eq(users.id, targetId))
+            .returning({ id: users.id });
 
-        if (result.matchedCount === 0) {
+        if (updated.length === 0) {
             return NextResponse.json({ message: "User not found" }, { status: 404 });
         }
 
@@ -165,7 +174,6 @@ export async function PUT(request) {
     }
 }
 
-//Delete a User
 export async function DELETE(request) {
     const auth = await verifyAdminFromRequest(request);
     if (!auth.ok) {
@@ -179,15 +187,14 @@ export async function DELETE(request) {
             return NextResponse.json({ message: "User ID is required" }, { status: 400 });
         }
 
-        if (!/^[0-9a-fA-F]{24}$/.test(id)) {
+        if (!isValidId(id)) {
             return NextResponse.json({ message: "Invalid User ID format" }, { status: 400 });
         }
 
-        await connectDB();
+        const db = await connectDB();
+        const deleted = await db.delete(users).where(eq(users.id, id)).returning({ id: users.id });
 
-        const result = await User.deleteOne({ _id: id });
-
-        if (result.deletedCount === 0) {
+        if (deleted.length === 0) {
             return NextResponse.json({ message: "User not found" }, { status: 404 });
         }
 

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
+import { and, eq, or } from "drizzle-orm";
 import { connectDB } from "@/lib/db";
-import ContentPage from "@/lib/models/ContentPage";
+import { contentPages } from "@/db/schema";
 
 const DEFAULT_POLICIES = {
   terms: {
@@ -57,7 +58,7 @@ const DEFAULT_POLICIES = {
 
 export async function GET(req, { params }) {
   try {
-    await connectDB();
+    const db = await connectDB();
     const resolvedParams = await params;
     const { slug } = resolvedParams;
 
@@ -65,16 +66,25 @@ export async function GET(req, { params }) {
       return NextResponse.json({ success: false, message: "Slug is required" }, { status: 400 });
     }
 
-    const policy = await ContentPage.findOne({
-      $or: [{ slug }, { url: `/${slug}` }, { url: slug }],
-      status: true
-    });
+    const [policy] = await db
+      .select()
+      .from(contentPages)
+      .where(
+        and(
+          or(
+            eq(contentPages.slug, slug),
+            eq(contentPages.url, `/${slug}`),
+            eq(contentPages.url, slug)
+          ),
+          eq(contentPages.status, true)
+        )
+      )
+      .limit(1);
 
     if (policy) {
       return NextResponse.json({ success: true, data: policy });
     }
 
-    // If not found in DB or draft, check default fallback
     if (DEFAULT_POLICIES[slug]) {
       return NextResponse.json({ success: true, data: DEFAULT_POLICIES[slug] });
     }

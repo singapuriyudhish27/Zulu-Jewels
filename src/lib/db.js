@@ -1,49 +1,84 @@
-import mongoose from 'mongoose';
+import { Pool } from 'pg';
+import { drizzle } from 'drizzle-orm/node-postgres';
+import * as schema from '@/db/schema';
 
-let cached = global.mongoose || { conn: null, promise: null };
+const globalForPg = globalThis;
 
-export async function connectDB() {
-  const MONGODB_URI = process.env.MONGODB_URI;
-  if (!MONGODB_URI) {
-    throw new Error('[DB] MONGODB_URI environment variable is not set. Add it to your .env file.');
+function getPool() {
+  if (globalForPg.__zuluPgPool) {
+    return globalForPg.__zuluPgPool;
   }
 
-  if (cached.conn) return cached.conn;
-
-  if (!cached.promise) {
-    cached.promise = mongoose.connect(MONGODB_URI, {
-      serverSelectionTimeoutMS: 5000,
-      connectTimeoutMS: 10000,
-      socketTimeoutMS: 45000,
-      maxPoolSize: 10,
-      minPoolSize: 2,
-    }).then((m) => m);
+  const connectionString = process.env.DATABASE_URL;
+  if (!connectionString) {
+    throw new Error('[DB] DATABASE_URL environment variable is not set. Add it to your .env file.');
   }
 
-  cached.conn = await cached.promise;
-  global.mongoose = cached;
+  const useSsl =
+    process.env.DATABASE_SSL === 'true' ||
+    connectionString.includes('sslmode=require');
 
-  // Strict Production Topology Certification Enforcement:
-  // Production MUST run on a MongoDB Replica Set to guarantee multi-document ACID transactions.
-  if (process.env.NODE_ENV === 'production') {
-    try {
-      const adminDb = cached.conn.connection.db.admin();
-      const status = await adminDb.command({ replSetGetStatus: 1 }).catch(() => null);
-      if (!status || !status.ok) {
-        throw new Error(
-          '[FATAL] Production topology violation: MongoDB is not running as a Replica Set. ' +
-          'Zulu-Jewels production deployment strictly requires MongoDB replica-set transaction support ' +
-          'to prevent inventory and financial inconsistency across multi-document writes.'
-        );
-      }
-    } catch (topoErr) {
-      if (topoErr.message.includes('Production topology violation')) {
-        throw topoErr;
-      }
-      // If replSetGetStatus is disallowed by user privileges or standalone, enforce fail-safe check
-      console.warn('[DB] Replica set status check warning:', topoErr.message);
-    }
-  }
+  const pool = new Pool({
+    connectionString,
+    max: Number(process.env.PG_POOL_MAX || 10),
+    min: Number(process.env.PG_POOL_MIN || 1),
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 10000,
+    ...(useSsl ? { ssl: { rejectUnauthorized: process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== 'false' } } : {}),
+  });
 
-  return cached.conn;
+  pool.on('error', (err) => {
+    console.error('[DB] Unexpected PostgreSQL pool error:', err.message);
+  });
+
+  globalForPg.__zuluPgPool = pool;
+  return pool;
 }
+
+function getDb() {
+  if (globalForPg.__zuluDrizzleDb) {
+    return globalForPg.__zuluDrizzleDb;
+  }
+  const instance = drizzle(getPool(), { schema });
+  globalForPg.__zuluDrizzleDb = instance;
+  return instance;
+}
+
+/**
+ * Lazily initialized Drizzle ORM instance backed by a singleton pg.Pool.
+ * Safe to import during Next.js build without DATABASE_URL connected.
+ */
+export const db = new Proxy(
+  {},
+  {
+    get(_target, prop) {
+      const instance = getDb();
+      const value = instance[prop];
+      return typeof value === 'function' ? value.bind(instance) : value;
+    },
+  }
+);
+
+/**
+ * Verifies connectivity to PostgreSQL and returns the Drizzle instance.
+ */
+export async function connectDB() {
+  const pool = getPool();
+  if (!globalForPg.__zuluPgVerified) {
+    await pool.query('SELECT 1');
+    globalForPg.__zuluPgVerified = true;
+  }
+  return getDb();
+}
+
+export async function checkDBHealth() {
+  try {
+    const pool = getPool();
+    await pool.query('SELECT 1');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export { getPool };

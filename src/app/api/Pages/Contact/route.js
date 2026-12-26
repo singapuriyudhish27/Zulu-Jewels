@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
+import { eq } from "drizzle-orm";
 import { connectDB } from "@/lib/db";
-import User from "@/lib/models/User";
-import Inquiry from "@/lib/models/Inquiry";
+import { users, inquiries } from "@/db/schema";
 import { cookies } from "next/headers";
 import jwt from "jsonwebtoken";
 import { rateLimit } from "@/lib/rateLimit";
@@ -12,11 +12,11 @@ async function getUserIdFromCookie() {
         const cookie = cookieStore.get("zulu_jewels");
         const token = cookie?.value;
         if (!token) return null;
-        
+
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
         return decoded?.userId || null;
-    } catch (error) {
-        return null; // Return null instead of throwing on invalid tokens
+    } catch {
+        return null;
     }
 }
 
@@ -57,15 +57,22 @@ export async function POST(req) {
             }, { status: 400 });
         }
 
-        // Get User if logged in
         const userId = await getUserIdFromCookie();
-        await connectDB();
+        const db = await connectDB();
 
         let userData = { name, email, phone };
 
-        // If logged in, fetch user details to complement/verify
         if (userId) {
-            const user = await User.findById(userId).select('firstName lastName email phone');
+            const [user] = await db
+                .select({
+                    firstName: users.firstName,
+                    lastName: users.lastName,
+                    email: users.email,
+                    phone: users.phone,
+                })
+                .from(users)
+                .where(eq(users.id, userId))
+                .limit(1);
 
             if (user) {
                 userData.name = userData.name || `${user.firstName} ${user.lastName}`;
@@ -74,9 +81,8 @@ export async function POST(req) {
             }
         }
 
-        // Inquiry Insert — name/email/phone stored in dedicated schema fields
-        await Inquiry.create({
-            user_id: userId, // Can be NULL for guest inquiries
+        await db.insert(inquiries).values({
+            user_id: userId,
             name: (userData.name || 'Anonymous').trim().slice(0, 200),
             email: (userData.email || '').trim().toLowerCase().slice(0, 254) || null,
             phone: (userData.phone || '').trim().slice(0, 30) || null,
@@ -90,8 +96,8 @@ export async function POST(req) {
         }, { status: 201 });
     } catch (error) {
         console.error("Contact API Error:", error);
-        return NextResponse.json({ 
-            success: false, 
+        return NextResponse.json({
+            success: false,
             message: "Internal Server Error"
         }, { status: 500 });
     }

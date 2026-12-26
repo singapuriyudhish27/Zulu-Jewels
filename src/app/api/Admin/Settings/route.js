@@ -1,12 +1,9 @@
 import { NextResponse } from 'next/server';
 import { connectDB } from '@/lib/db';
-import SiteSetting from '@/lib/models/SiteSetting';
+import { siteSettings } from '@/db/schema';
 import { verifyAdminFromRequest } from '@/lib/adminAuth';
 import { getSiteSettings, getMaintenanceStatus } from '@/lib/maintenance';
-import {
-  getCurrentAdminSlug,
-  getAdminPortalPath,
-} from '@/lib/adminSecurity';
+import { getCurrentAdminSlug, getAdminPortalPath } from '@/lib/adminSecurity';
 
 export async function GET(req) {
   const auth = await verifyAdminFromRequest(req);
@@ -76,19 +73,23 @@ export async function PUT(req) {
       }
     }
 
-    await connectDB();
+    const db = await connectDB();
+    const now = new Date();
+    const nextValues = {
+      maintenance_enabled: Boolean(maintenanceEnabled),
+      maintenance_message: maintenanceMessage || null,
+      maintenance_starts_at: maintenanceEnabled ? new Date(maintenanceStartsAt) : null,
+      maintenance_ends_at: maintenanceEnabled ? new Date(maintenanceEndsAt) : null,
+      updated_at: now,
+    };
 
-    // Upsert the site settings document
-    await SiteSetting.findOneAndUpdate(
-      {},
-      {
-        maintenance_enabled: Boolean(maintenanceEnabled),
-        maintenance_message: maintenanceMessage || null,
-        maintenance_starts_at: maintenanceEnabled ? new Date(maintenanceStartsAt) : null,
-        maintenance_ends_at: maintenanceEnabled ? new Date(maintenanceEndsAt) : null,
-      },
-      { upsert: true, new: true }
-    );
+    await db
+      .insert(siteSettings)
+      .values({ id: 1, ...nextValues })
+      .onConflictDoUpdate({
+        target: siteSettings.id,
+        set: nextValues,
+      });
 
     const settings = await getSiteSettings();
     const maintenance = await getMaintenanceStatus();

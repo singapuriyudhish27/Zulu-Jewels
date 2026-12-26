@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
+import { eq, inArray, or } from "drizzle-orm";
 import { connectDB } from "@/lib/db";
-import ContentPage from "@/lib/models/ContentPage";
+import { contentPages } from "@/db/schema";
 import { verifyAdminFromRequest } from "@/lib/adminAuth";
 import { saveFile } from "@/lib/storage";
 
@@ -55,7 +56,6 @@ const DEFAULT_POLICIES = {
   }
 };
 
-// GET: Fetch policy or both policies
 export async function GET(req) {
   const auth = await verifyAdminFromRequest(req);
   if (!auth.ok) {
@@ -63,14 +63,22 @@ export async function GET(req) {
   }
 
   try {
-    await connectDB();
+    const db = await connectDB();
     const { searchParams } = new URL(req.url);
     const slug = searchParams.get('slug');
 
     if (slug) {
-      let policy = await ContentPage.findOne({ 
-        $or: [{ slug }, { url: `/${slug}` }, { url: slug }] 
-      });
+      let [policy] = await db
+        .select()
+        .from(contentPages)
+        .where(
+          or(
+            eq(contentPages.slug, slug),
+            eq(contentPages.url, `/${slug}`),
+            eq(contentPages.url, slug)
+          )
+        )
+        .limit(1);
 
       if (!policy && DEFAULT_POLICIES[slug]) {
         policy = DEFAULT_POLICIES[slug];
@@ -79,17 +87,19 @@ export async function GET(req) {
       return NextResponse.json({ success: true, policy });
     }
 
-    // Fetch both terms and privacy
-    const pages = await ContentPage.find({
-      $or: [
-        { slug: { $in: ['terms', 'privacy'] } },
-        { url: { $in: ['/terms', '/privacy', 'terms', 'privacy'] } }
-      ]
-    });
+    const pages = await db
+      .select()
+      .from(contentPages)
+      .where(
+        or(
+          inArray(contentPages.slug, ['terms', 'privacy']),
+          inArray(contentPages.url, ['/terms', '/privacy', 'terms', 'privacy'])
+        )
+      );
 
     const result = {
-      terms: pages.find(p => p.slug === 'terms' || p.url?.includes('terms')) || DEFAULT_POLICIES.terms,
-      privacy: pages.find(p => p.slug === 'privacy' || p.url?.includes('privacy')) || DEFAULT_POLICIES.privacy,
+      terms: pages.find((p) => p.slug === 'terms' || p.url?.includes('terms')) || DEFAULT_POLICIES.terms,
+      privacy: pages.find((p) => p.slug === 'privacy' || p.url?.includes('privacy')) || DEFAULT_POLICIES.privacy,
     };
 
     return NextResponse.json({ success: true, policies: result });
@@ -99,7 +109,6 @@ export async function GET(req) {
   }
 }
 
-// POST/PUT: Update or upload policy content & PDF
 export async function POST(req) {
   const auth = await verifyAdminFromRequest(req);
   if (!auth.ok) {
@@ -107,7 +116,7 @@ export async function POST(req) {
   }
 
   try {
-    await connectDB();
+    const db = await connectDB();
 
     const contentType = req.headers.get("content-type") || "";
     let slug = "";
@@ -134,7 +143,7 @@ export async function POST(req) {
       slug = json.slug || "";
       page_name = json.page_name || "";
       content = json.content || "";
-      status = json.status !== undefined ? json.status : true;
+      status = json.status !== undefined ? Boolean(json.status) : true;
       removePdf = Boolean(json.remove_pdf);
       if (json.pdf_url) {
         uploadedPdfUrl = json.pdf_url;
@@ -149,9 +158,10 @@ export async function POST(req) {
     const updateData = {
       page_name: page_name || defaultTitle,
       url: `/${slug}`,
-      slug: slug,
-      content: content,
-      status: status,
+      slug,
+      content,
+      status,
+      updated_at: new Date(),
     };
 
     if (uploadedPdfUrl) {
@@ -160,18 +170,31 @@ export async function POST(req) {
       updateData.pdf_url = null;
     }
 
-    const updated = await ContentPage.findOneAndUpdate(
-      { $or: [{ slug }, { url: `/${slug}` }] },
-      { $set: updateData },
-      { upsert: true, new: true }
-    );
+    const [existing] = await db
+      .select({ id: contentPages.id })
+      .from(contentPages)
+      .where(or(eq(contentPages.slug, slug), eq(contentPages.url, `/${slug}`)))
+      .limit(1);
+
+    let updated;
+    if (existing) {
+      [updated] = await db
+        .update(contentPages)
+        .set(updateData)
+        .where(eq(contentPages.id, existing.id))
+        .returning();
+    } else {
+      [updated] = await db
+        .insert(contentPages)
+        .values(updateData)
+        .returning();
+    }
 
     return NextResponse.json({
       success: true,
       message: `${updateData.page_name} updated successfully!`,
       policy: updated
     }, { status: 200 });
-
   } catch (error) {
     console.error("Error updating policy:", error);
     return NextResponse.json({ success: false, message: error.message || "Failed to update policy" }, { status: 500 });

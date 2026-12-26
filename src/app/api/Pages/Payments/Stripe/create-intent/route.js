@@ -1,23 +1,22 @@
 import { NextResponse } from "next/server";
 import Stripe from "stripe";
 import crypto from "crypto";
+import { and, eq } from "drizzle-orm";
 import { cookies } from "next/headers";
 import jwt from "jsonwebtoken";
 import { connectDB } from "@/lib/db";
 import { calculateOrderPricing } from "@/lib/pricing";
-import CheckoutSession from "@/lib/models/CheckoutSession";
+import { checkoutSessions } from "@/db/schema";
 
 const ALLOWED_CURRENCIES = ['INR', 'USD', 'EUR', 'GBP', 'AED', 'SGD', 'AUD', 'CAD', 'JPY', 'CHF', 'NZD', 'MYR', 'HKD', 'ZAR', 'SAR', 'THB'];
 
-// Helper function to extract user from session cookie
 async function getUserFromCookie() {
     const cookieStore = await cookies();
     const cookie = cookieStore.get("zulu_jewels")?.value;
     if (!cookie) return null;
     try {
-        const decoded = jwt.verify(cookie, process.env.JWT_SECRET);
-        return decoded;
-    } catch (err) {
+        return jwt.verify(cookie, process.env.JWT_SECRET);
+    } catch {
         return null;
     }
 }
@@ -33,11 +32,11 @@ export async function POST(req) {
         return NextResponse.json({ error: "Stripe is not configured on the server." }, { status: 500 });
     }
 
-    const { 
-        checkoutId: clientCheckoutId, 
-        currency = "INR", 
-        specificItem, 
-        totalPayable, 
+    const {
+        checkoutId: clientCheckoutId,
+        currency = "INR",
+        specificItem,
+        totalPayable,
         promoCode,
         shippingAddress = ""
     } = await req.json();
@@ -46,12 +45,16 @@ export async function POST(req) {
         ? currency.toUpperCase()
         : 'INR';
 
-    await connectDB();
+    const db = await connectDB();
     const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
     const checkout_id = clientCheckoutId || `chk_${crypto.randomUUID()}`;
 
-    // 1. Check for existing active CheckoutSession (Idempotency)
-    let session = await CheckoutSession.findOne({ checkout_id, user_id: user.userId });
+    let [session] = await db
+        .select()
+        .from(checkoutSessions)
+        .where(and(eq(checkoutSessions.checkout_id, checkout_id), eq(checkoutSessions.user_id, user.userId)))
+        .limit(1);
+
     if (session && session.status === 'OPEN' && session.provider_order_id && session.provider === 'stripe') {
         try {
             const existingIntent = await stripe.paymentIntents.retrieve(session.provider_order_id);
@@ -67,7 +70,6 @@ export async function POST(req) {
         }
     }
 
-    // 2. Calculate server-authoritative order pricing (in integer paise)
     let pricing;
     try {
         pricing = await calculateOrderPricing({
@@ -87,7 +89,6 @@ export async function POST(req) {
         return NextResponse.json({ error: "Invalid payment amount calculated" }, { status: 400 });
     }
 
-    // Client sanity check
     if (totalPayable !== undefined && totalPayable !== null) {
         const payablePaise = Math.round(Number(totalPayable) * 100);
         const minAcceptablePaise = specificItem ? pricing.subtotal_paise : pricing.total_paise;
@@ -96,9 +97,8 @@ export async function POST(req) {
         }
     }
 
-    // 3. Persist Immutable CheckoutSession Snapshot
-    const expires_at = new Date(Date.now() + 60 * 60 * 1000); // 1 hour TTL
-    const checkoutItems = pricing.items.map(it => ({
+    const expires_at = new Date(Date.now() + 60 * 60 * 1000);
+    const checkoutItems = pricing.items.map((it) => ({
         product_id: it.product_id,
         variant_id: it.variant_id || null,
         quantity: it.quantity,
@@ -107,27 +107,29 @@ export async function POST(req) {
     }));
 
     if (!session) {
-        session = await CheckoutSession.create({
-            checkout_id,
-            user_id: user.userId,
-            items: checkoutItems,
-            pricing: {
-                subtotal_paise: pricing.subtotal_paise,
-                discount_paise: pricing.discount_paise,
-                tax_paise: pricing.tax_paise,
-                shipping_paise: pricing.shipping_paise,
-                total_paise: pricing.total_paise,
-                promo_code: promoCode || null,
-                currency: safeCurrency
-            },
-            shipping_address: shippingAddress,
-            provider: 'stripe',
-            status: 'OPEN',
-            expires_at
-        });
+        [session] = await db
+            .insert(checkoutSessions)
+            .values({
+                checkout_id,
+                user_id: user.userId,
+                items: checkoutItems,
+                pricing: {
+                    subtotal_paise: pricing.subtotal_paise,
+                    discount_paise: pricing.discount_paise,
+                    tax_paise: pricing.tax_paise,
+                    shipping_paise: pricing.shipping_paise,
+                    total_paise: pricing.total_paise,
+                    promo_code: promoCode || null,
+                    currency: safeCurrency
+                },
+                shipping_address: shippingAddress,
+                provider: 'stripe',
+                status: 'OPEN',
+                expires_at
+            })
+            .returning();
     }
 
-    // 4. Create Stripe PaymentIntent with Stripe native idempotency key
     const paymentIntent = await stripe.paymentIntents.create({
         amount: total_paise,
         currency: safeCurrency.toLowerCase(),
@@ -141,16 +143,16 @@ export async function POST(req) {
         idempotencyKey: `pi_${checkout_id}`
     });
 
-    // Link provider order ID to CheckoutSession
-    session.provider_order_id = paymentIntent.id;
-    await session.save();
+    await db
+        .update(checkoutSessions)
+        .set({ provider_order_id: paymentIntent.id, updated_at: new Date() })
+        .where(eq(checkoutSessions.id, session.id));
 
     return NextResponse.json({
         checkoutId: checkout_id,
         clientSecret: paymentIntent.client_secret,
         amount: pricing.total
     });
-
   } catch (error) {
     console.error("Stripe Checkout Error:", error);
     return NextResponse.json({ error: "Payment service temporarily unavailable. Please try again." }, { status: 500 });

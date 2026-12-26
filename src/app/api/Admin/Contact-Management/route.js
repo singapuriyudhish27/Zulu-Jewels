@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server";
+import { count, desc, eq, inArray } from "drizzle-orm";
 import { connectDB } from "@/lib/db";
-import Inquiry from "@/lib/models/Inquiry";
-import User from "@/lib/models/User";
+import { inquiries, users } from "@/db/schema";
 import { verifyAdminFromRequest } from "@/lib/adminAuth";
+import { isValidId } from "@/lib/validators";
 
 export async function GET(req) {
     const auth = await verifyAdminFromRequest(req);
@@ -10,39 +11,48 @@ export async function GET(req) {
         return NextResponse.json({ message: auth.message }, { status: auth.status });
     }
     try {
-        await connectDB();
+        const db = await connectDB();
 
         const url = new URL(req.url);
         const page = Math.max(parseInt(url.searchParams.get("page") || "1", 10), 1);
         const limit = Math.min(Math.max(parseInt(url.searchParams.get("limit") || "20", 10), 1), 100);
-        const skip = (page - 1) * limit;
+        const offset = (page - 1) * limit;
 
-        const totalInquiries = await Inquiry.countDocuments();
-        const inquiries = await Inquiry.find().sort({ _id: -1 }).skip(skip).limit(limit).lean();
+        const [{ value: totalInquiriesRaw }] = await db.select({ value: count() }).from(inquiries);
+        const totalInquiries = Number(totalInquiriesRaw || 0);
 
+        const inquiryRows = await db
+            .select()
+            .from(inquiries)
+            .orderBy(desc(inquiries.created_at))
+            .limit(limit)
+            .offset(offset);
 
-        const userIds = inquiries.map(i => i.user_id).filter(Boolean);
+        const userIds = [...new Set(inquiryRows.map((i) => i.user_id).filter(Boolean))];
+        const userRows = userIds.length > 0
+            ? await db
+                .select({
+                    id: users.id,
+                    firstName: users.firstName,
+                    lastName: users.lastName,
+                    email: users.email,
+                    phone: users.phone,
+                    is_active: users.is_active,
+                    is_verified: users.is_verified,
+                })
+                .from(users)
+                .where(inArray(users.id, userIds))
+            : [];
+        const usersMap = Object.fromEntries(userRows.map((u) => [u.id, u]));
 
-        // Fetch users in bulk
-        const users = await User.find({ _id: { $in: userIds } })
-            .select('firstName lastName email phone is_active is_verified')
-            .lean();
-        
-        const usersMap = {};
-        for (const u of users) {
-            usersMap[u._id.toString()] = u;
-        }
-
-        const data = inquiries.map(i => {
-            const user = i.user_id ? usersMap[i.user_id.toString()] : null;
-
-            // Prefer dedicated schema fields; fall back to linked User document
-            const contactName  = i.name  || (user ? `${user.firstName || ''} ${user.lastName || ''}`.trim() : null) || null;
+        const data = inquiryRows.map((i) => {
+            const user = i.user_id ? usersMap[i.user_id] : null;
+            const contactName = i.name || (user ? `${user.firstName || ''} ${user.lastName || ''}`.trim() : null) || null;
             const contactEmail = i.email || user?.email || null;
             const contactPhone = i.phone || user?.phone || null;
 
             return {
-                userId: user?._id || null,
+                userId: user?.id || null,
                 firstName: user?.firstName || null,
                 lastName: user?.lastName || null,
                 email: contactEmail,
@@ -51,7 +61,7 @@ export async function GET(req) {
                 is_active: user?.is_active ?? null,
                 is_verified: user?.is_verified ?? null,
                 inquiry: {
-                    id: i._id,
+                    id: i.id,
                     category: i.inquiry_category,
                     message: i.message,
                     status: i.status,
@@ -82,14 +92,14 @@ export async function PUT(req) {
         return NextResponse.json({ message: auth.message }, { status: auth.status });
     }
     try {
-        await connectDB();
+        const db = await connectDB();
         const { id, status } = await req.json();
 
-        if (!id || !status) {
-            return NextResponse.json({ success: false, message: "ID and Status are required" }, { status: 400 });
+        if (!id || !status || !isValidId(id)) {
+            return NextResponse.json({ success: false, message: "Valid ID and Status are required" }, { status: 400 });
         }
 
-        await Inquiry.updateOne({ _id: id }, { status });
+        await db.update(inquiries).set({ status }).where(eq(inquiries.id, id));
 
         return NextResponse.json({ success: true, message: "Status updated successfully" }, { status: 200 });
     } catch (error) {
@@ -104,15 +114,15 @@ export async function DELETE(req) {
         return NextResponse.json({ message: auth.message }, { status: auth.status });
     }
     try {
-        await connectDB();
+        const db = await connectDB();
         const { searchParams } = new URL(req.url);
         const id = searchParams.get('id');
 
-        if (!id) {
-            return NextResponse.json({ success: false, message: "ID is required" }, { status: 400 });
+        if (!id || !isValidId(id)) {
+            return NextResponse.json({ success: false, message: "Valid ID is required" }, { status: 400 });
         }
 
-        await Inquiry.deleteOne({ _id: id });
+        await db.delete(inquiries).where(eq(inquiries.id, id));
 
         return NextResponse.json({ success: true, message: "Inquiry deleted successfully" }, { status: 200 });
     } catch (error) {

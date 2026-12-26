@@ -4,7 +4,7 @@
  */
 
 export function getOrderRefundedTemplate({ order, customer, user, items, transaction }) {
-    const orderId = String(order._id).slice(-8).toUpperCase();
+    const orderId = String(order.id || order._id).slice(-8).toUpperCase();
     const orderDate = new Date(order.order_date || order.created_at).toLocaleDateString('en-IN', {
         year: 'numeric', month: 'long', day: 'numeric'
     });
