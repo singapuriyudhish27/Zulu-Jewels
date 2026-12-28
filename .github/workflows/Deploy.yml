@@ -1,16 +1,318 @@
-name: Build & Deploy Zulu-Jewels
+# name: Build & Deploy Zulu-Jewels
+
+# on:
+#   pull_request:
+#     branches:
+#       - main
+#   push:
+#     branches:
+#       - main
+#   workflow_dispatch:
+#     inputs:
+#       image_tag:
+#         description: "Optional GHCR image tag (e.g. 7-char SHA) to redeploy/roll back (skips CI & build)"
+#         required: false
+#         type: string
+#         default: ""
+
+# permissions:
+#   contents: read
+
+# concurrency:
+#   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+#   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# env:
+#   REGISTRY: ghcr.io
+
+# jobs:
+#   # ─── Job 1: CI Quality Gate (PRs + main pushes) ────────────────────────────
+#   ci:
+#     name: CI Quality Gate
+#     if: github.event_name != 'workflow_dispatch' || inputs.image_tag == ''
+#     runs-on: ubuntu-latest
+
+#     steps:
+#       - name: Checkout repository
+#         uses: actions/checkout@v4
+
+#       - name: Set up Node.js 20
+#         uses: actions/setup-node@v4
+#         with:
+#           node-version: "20"
+#           cache: npm
+
+#       - name: Install dependencies
+#         run: npm ci
+
+#       - name: Run ESLint
+#         run: npm run lint
+
+#       - name: Check migration & config script syntax
+#         run: |
+#           node --check scripts/migrate.js
+#           node --check drizzle.config.js
+
+#       - name: Validate Docker entrypoint script
+#         run: |
+#           sh -n docker-entrypoint.sh
+#           if grep -q $'\r' docker-entrypoint.sh; then
+#             echo "ERROR: docker-entrypoint.sh contains CRLF line endings."
+#             exit 1
+#           fi
+
+#       - name: Verify Drizzle migration journal consistency
+#         run: |
+#           node -e "
+#             const fs = require('fs');
+#             const path = require('path');
+#             const journalPath = path.join('drizzle', 'meta', '_journal.json');
+#             if (!fs.existsSync(journalPath)) {
+#               throw new Error('Missing drizzle/meta/_journal.json');
+#             }
+#             const journal = JSON.parse(fs.readFileSync(journalPath, 'utf8'));
+#             const journalTags = new Set((journal.entries || []).map((e) => e.tag + '.sql'));
+#             const sqlFiles = fs.readdirSync('drizzle').filter((f) => f.endsWith('.sql'));
+#             for (const file of journalTags) {
+#               if (!sqlFiles.includes(file)) {
+#                 throw new Error('Journal references missing SQL file: ' + file);
+#               }
+#             }
+#             for (const file of sqlFiles) {
+#               if (!journalTags.has(file)) {
+#                 throw new Error('SQL file missing from _journal.json: ' + file);
+#               }
+#             }
+#             console.log('Drizzle journal OK (' + sqlFiles.length + ' migrations).');
+#           "
+
+#       - name: Audit production dependencies (advisory)
+#         continue-on-error: true
+#         run: npm audit --omit=dev --audit-level=high
+
+#   # ─── Job 2: Build, Smoke-Test & Push Docker Image to GHCR ──────────────────
+#   build-and-push:
+#     name: Build & Push to GHCR
+#     needs: ci
+#     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.image_tag == '')
+#     runs-on: ubuntu-latest
+#     permissions:
+#       contents: read
+#       packages: write
+#     outputs:
+#       image_url: ${{ steps.image_info.outputs.image_url }}
+#       image_tag: ${{ steps.image_info.outputs.image_tag }}
+
+#     steps:
+#       - name: Checkout repository
+#         uses: actions/checkout@v4
+
+#       - name: Set up Docker Buildx
+#         uses: docker/setup-buildx-action@v3
+
+#       - name: Login to GHCR
+#         uses: docker/login-action@v3
+#         with:
+#           registry: ${{ env.REGISTRY }}
+#           username: ${{ github.actor }}
+#           password: ${{ secrets.GITHUB_TOKEN }}
+
+#       - name: Compute image name & tags
+#         id: image_info
+#         run: |
+#           IMAGE_TAG=$(echo "${GITHUB_SHA}" | cut -c1-7)
+#           IMAGE_NAME_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+#           IMAGE_URL="${REGISTRY}/${IMAGE_NAME_LOWER}:${IMAGE_TAG}"
+#           LATEST_URL="${REGISTRY}/${IMAGE_NAME_LOWER}:latest"
+
+#           echo "IMAGE_TAG=${IMAGE_TAG}" >> "$GITHUB_ENV"
+#           echo "IMAGE_URL=${IMAGE_URL}" >> "$GITHUB_ENV"
+#           echo "LATEST_URL=${LATEST_URL}" >> "$GITHUB_ENV"
+#           echo "image_tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+#           echo "image_url=${IMAGE_URL}" >> "$GITHUB_OUTPUT"
+#           echo "latest_url=${LATEST_URL}" >> "$GITHUB_OUTPUT"
+
+#       - name: Check build-time NEXT_PUBLIC variables
+#         run: |
+#           for var_name in \
+#             NEXT_PUBLIC_BASE_URL \
+#             NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY \
+#             NEXT_PUBLIC_RAZORPAY_KEY_ID \
+#             NEXT_PUBLIC_GOOGLE_MAPS_API_KEY; do
+#             if [ -z "${!var_name}" ]; then
+#               echo "::warning::Repository variable ${var_name} is empty — client bundle will bake an empty value."
+#             fi
+#           done
+#         env:
+#           NEXT_PUBLIC_BASE_URL: ${{ vars.NEXT_PUBLIC_BASE_URL }}
+#           NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY: ${{ vars.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY }}
+#           NEXT_PUBLIC_RAZORPAY_KEY_ID: ${{ vars.NEXT_PUBLIC_RAZORPAY_KEY_ID }}
+#           NEXT_PUBLIC_GOOGLE_MAPS_API_KEY: ${{ vars.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY }}
+
+#       # The expensive Next.js build runs here on GitHub's runner, NOT on CapRover/Linux server.
+#       - name: Build Docker image (with GHA layer cache)
+#         uses: docker/build-push-action@v6
+#         with:
+#           context: .
+#           file: ./Dockerfile
+#           load: true
+#           push: false
+#           tags: |
+#             ${{ env.IMAGE_URL }}
+#             ${{ env.LATEST_URL }}
+#           cache-from: type=gha
+#           cache-to: type=gha,mode=max
+#           build-args: |
+#             NEXT_PUBLIC_BASE_URL=${{ vars.NEXT_PUBLIC_BASE_URL }}
+#             NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY=${{ vars.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY }}
+#             NEXT_PUBLIC_RAZORPAY_KEY_ID=${{ vars.NEXT_PUBLIC_RAZORPAY_KEY_ID }}
+#             NEXT_PUBLIC_GOOGLE_MAPS_API_KEY=${{ vars.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY }}
+
+#       # Verify entrypoint & standalone migrator dependencies before pushing to GHCR.
+#       - name: Smoke test migrator dependencies in built image
+#         run: |
+#           docker run --rm "${IMAGE_URL}" node -e "
+#             require('pg');
+#             require('drizzle-orm/node-postgres');
+#             require('drizzle-orm/node-postgres/migrator');
+#             console.log('[smoke-test] Migrator dependencies resolved OK.');
+#           "
+
+#       - name: Push image tags to GHCR
+#         run: |
+#           docker push "${IMAGE_URL}"
+#           docker push "${LATEST_URL}"
+
+#   # ─── Job 3: Deploy Image to CapRover (supports rollback via image_tag) ─────
+#   deploy:
+#     name: Deploy to CapRover
+#     needs: build-and-push
+#     if: >-
+#       always() && (
+#         (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.build-and-push.result == 'success') ||
+#         (github.event_name == 'workflow_dispatch' && (inputs.image_tag != '' || needs.build-and-push.result == 'success'))
+#       )
+#     runs-on: ubuntu-latest
+
+#     steps:
+#       - name: Resolve target image tag
+#         id: target
+#         run: |
+#           if [ -n "${ROLLBACK_TAG}" ]; then
+#             if ! echo "${ROLLBACK_TAG}" | grep -Eq '^[a-zA-Z0-9._-]+$'; then
+#               echo "ERROR: Invalid image_tag '${ROLLBACK_TAG}'."
+#               exit 1
+#             fi
+#             IMAGE_NAME_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+#             TARGET_IMAGE="${REGISTRY}/${IMAGE_NAME_LOWER}:${ROLLBACK_TAG}"
+#             TARGET_TAG="${ROLLBACK_TAG}"
+#             echo "Deploying rollback/selected image: ${TARGET_IMAGE}"
+#           else
+#             TARGET_IMAGE="${BUILT_IMAGE_URL}"
+#             TARGET_TAG="${BUILT_IMAGE_TAG}"
+#             echo "Deploying newly built image: ${TARGET_IMAGE}"
+#           fi
+#           echo "image_url=${TARGET_IMAGE}" >> "$GITHUB_OUTPUT"
+#           echo "image_tag=${TARGET_TAG}" >> "$GITHUB_OUTPUT"
+#         env:
+#           ROLLBACK_TAG: ${{ inputs.image_tag }}
+#           BUILT_IMAGE_URL: ${{ needs.build-and-push.outputs.image_url }}
+#           BUILT_IMAGE_TAG: ${{ needs.build-and-push.outputs.image_tag }}
+
+#       - name: Deploy image to CapRover
+#         uses: caprover/deploy-from-github@v1.1.2
+#         with:
+#           server: ${{ secrets.CAPROVER_SERVER }}
+#           app: ${{ secrets.APP_NAME }}
+#           token: ${{ secrets.APP_TOKEN }}
+#           image: ${{ steps.target.outputs.image_url }}
+
+#       - name: Record deployment summary
+#         run: |
+#           {
+#             echo "### Deployed to CapRover"
+#             echo "- **Image:** \`${{ steps.target.outputs.image_url }}\`"
+#             echo "- **Tag:** \`${{ steps.target.outputs.image_tag }}\`"
+#             echo "- **Trigger:** \`${{ github.event_name }}\`"
+#           } >> "$GITHUB_STEP_SUMMARY"
+
+#   # ─── Job 4: Post-Deploy Health Check ───────────────────────────────────────
+#   verify:
+#     name: Verify Health Check
+#     needs: deploy
+#     if: success()
+#     runs-on: ubuntu-latest
+
+#     steps:
+#       - name: Probe /api/maintenance/status
+#         env:
+#           HEALTHCHECK_URL: ${{ vars.HEALTHCHECK_URL }}
+#         run: |
+#           if [ -z "${HEALTHCHECK_URL}" ]; then
+#             echo "::warning::Repository variable HEALTHCHECK_URL is not set. Skipping post-deploy health probe (set it to https://<your-domain>/api/maintenance/status)."
+#             exit 0
+#           fi
+
+#           MAX_ATTEMPTS=12
+#           SLEEP_SECONDS=10
+
+#           for attempt in $(seq 1 "${MAX_ATTEMPTS}"); do
+#             BODY_FILE=$(mktemp)
+#             HTTP_CODE=$(curl -sS -o "${BODY_FILE}" -w "%{http_code}" --max-time 15 "${HEALTHCHECK_URL}" || echo "000")
+#             echo "[health] Attempt ${attempt}/${MAX_ATTEMPTS}: HTTP ${HTTP_CODE}"
+
+#             if [ "${HTTP_CODE}" = "200" ]; then
+#               if node -e "
+#                 const fs = require('fs');
+#                 const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+#                 if (data.status === 'healthy' && data.database === 'connected') {
+#                   process.exit(0);
+#                 }
+#                 console.log('[health] Unexpected payload:', JSON.stringify(data));
+#                 process.exit(1);
+#               " "${BODY_FILE}"; then
+#                 echo "[health] Service is healthy and database is connected."
+#                 rm -f "${BODY_FILE}"
+#                 exit 0
+#               fi
+#             fi
+
+#             rm -f "${BODY_FILE}"
+#             if [ "${attempt}" -lt "${MAX_ATTEMPTS}" ]; then
+#               sleep "${SLEEP_SECONDS}"
+#             fi
+#           done
+
+#           {
+#             echo "### Health Check Failed"
+#             echo "Endpoint \`${HEALTHCHECK_URL}\` did not return HTTP 200 with \`status: healthy\` and \`database: connected\` after ${MAX_ATTEMPTS} attempts."
+#             echo ""
+#             echo "**Rollback:** Go to **Actions → Build & Deploy Zulu-Jewels → Run workflow** and pass the previous working 7-char \`image_tag\`."
+#           } >> "$GITHUB_STEP_SUMMARY"
+#           exit 1
+
+
+
+
+
+
+
+
+name: Build & Deploy Zulu Jewels
 
 on:
   pull_request:
     branches:
       - main
+
   push:
     branches:
       - main
+
   workflow_dispatch:
     inputs:
       image_tag:
-        description: "Optional GHCR image tag (e.g. 7-char SHA) to redeploy/roll back (skips CI & build)"
+        description: "Existing GHCR image tag to deploy or rollback (e.g. 7-character commit SHA). Leave empty to build a new image."
         required: false
         type: string
         default: ""
@@ -19,14 +321,19 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: zulu-jewels-production
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
+  IMAGE_NAME: ghcr.io/singapuriyudhish27/zulu-jewels
 
 jobs:
-  # ─── Job 1: CI Quality Gate (PRs + main pushes) ────────────────────────────
+
+  # ==========================================
+  # JOB 1: CI QUALITY GATE
+  # ==========================================
+
   ci:
     name: CI Quality Gate
     if: github.event_name != 'workflow_dispatch' || inputs.image_tag == ''
@@ -36,7 +343,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 20
+      - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -48,59 +355,80 @@ jobs:
       - name: Run ESLint
         run: npm run lint
 
-      - name: Check migration & config script syntax
+      - name: Check migration and config syntax
         run: |
           node --check scripts/migrate.js
           node --check drizzle.config.js
 
-      - name: Validate Docker entrypoint script
+      - name: Validate Docker entrypoint
         run: |
           sh -n docker-entrypoint.sh
+
           if grep -q $'\r' docker-entrypoint.sh; then
-            echo "ERROR: docker-entrypoint.sh contains CRLF line endings."
+            echo "ERROR: CRLF line endings detected."
             exit 1
           fi
 
-      - name: Verify Drizzle migration journal consistency
+      - name: Verify Drizzle migration journal
         run: |
           node -e "
-            const fs = require('fs');
-            const path = require('path');
-            const journalPath = path.join('drizzle', 'meta', '_journal.json');
-            if (!fs.existsSync(journalPath)) {
-              throw new Error('Missing drizzle/meta/_journal.json');
+          const fs = require('fs');
+          const path = require('path');
+
+          const journalPath = path.join('drizzle', 'meta', '_journal.json');
+
+          if (!fs.existsSync(journalPath)) {
+            throw new Error('Missing Drizzle migration journal');
+          }
+
+          const journal = JSON.parse(fs.readFileSync(journalPath, 'utf8'));
+
+          const journalTags = new Set(
+            (journal.entries || []).map(e => e.tag + '.sql')
+          );
+
+          const sqlFiles = fs.readdirSync('drizzle')
+            .filter(f => f.endsWith('.sql'));
+
+          for (const file of journalTags) {
+            if (!sqlFiles.includes(file)) {
+              throw new Error('Missing migration: ' + file);
             }
-            const journal = JSON.parse(fs.readFileSync(journalPath, 'utf8'));
-            const journalTags = new Set((journal.entries || []).map((e) => e.tag + '.sql'));
-            const sqlFiles = fs.readdirSync('drizzle').filter((f) => f.endsWith('.sql'));
-            for (const file of journalTags) {
-              if (!sqlFiles.includes(file)) {
-                throw new Error('Journal references missing SQL file: ' + file);
-              }
+          }
+
+          for (const file of sqlFiles) {
+            if (!journalTags.has(file)) {
+              throw new Error('Migration missing from journal: ' + file);
             }
-            for (const file of sqlFiles) {
-              if (!journalTags.has(file)) {
-                throw new Error('SQL file missing from _journal.json: ' + file);
-              }
-            }
-            console.log('Drizzle journal OK (' + sqlFiles.length + ' migrations).');
+          }
+
+          console.log('Drizzle migration journal verified.');
           "
 
-      - name: Audit production dependencies (advisory)
+      - name: Audit production dependencies
         continue-on-error: true
         run: npm audit --omit=dev --audit-level=high
 
-  # ─── Job 2: Build, Smoke-Test & Push Docker Image to GHCR ──────────────────
+
+  # ==========================================
+  # JOB 2: BUILD, SCAN & PUSH TO GHCR
+  # ==========================================
+
   build-and-push:
-    name: Build & Push to GHCR
+    name: Build & Push Docker Image
     needs: ci
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.image_tag == '')
+
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && inputs.image_tag == '')
+
     runs-on: ubuntu-latest
+
     permissions:
       contents: read
       packages: write
+
     outputs:
-      image_url: ${{ steps.image_info.outputs.image_url }}
       image_tag: ${{ steps.image_info.outputs.image_tag }}
 
     steps:
@@ -110,183 +438,299 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Login to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Compute image name & tags
+      - name: Generate image tag
         id: image_info
         run: |
-          IMAGE_TAG=$(echo "${GITHUB_SHA}" | cut -c1-7)
-          IMAGE_NAME_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
-          IMAGE_URL="${REGISTRY}/${IMAGE_NAME_LOWER}:${IMAGE_TAG}"
-          LATEST_URL="${REGISTRY}/${IMAGE_NAME_LOWER}:latest"
+          IMAGE_TAG="${GITHUB_SHA::7}"
 
-          echo "IMAGE_TAG=${IMAGE_TAG}" >> "$GITHUB_ENV"
-          echo "IMAGE_URL=${IMAGE_URL}" >> "$GITHUB_ENV"
-          echo "LATEST_URL=${LATEST_URL}" >> "$GITHUB_ENV"
           echo "image_tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
-          echo "image_url=${IMAGE_URL}" >> "$GITHUB_OUTPUT"
-          echo "latest_url=${LATEST_URL}" >> "$GITHUB_OUTPUT"
 
-      - name: Check build-time NEXT_PUBLIC variables
+      - name: Check public build variables
+        env:
+          NEXT_PUBLIC_BASE_URL: ${{ vars.NEXT_PUBLIC_BASE_URL }}
+          NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY: ${{ vars.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY }}
+          NEXT_PUBLIC_RAZORPAY_KEY_ID: ${{ vars.NEXT_PUBLIC_RAZORPAY_KEY_ID }}
+          NEXT_PUBLIC_GOOGLE_MAPS_API_KEY: ${{ vars.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY }}
         run: |
           for var_name in \
             NEXT_PUBLIC_BASE_URL \
             NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY \
             NEXT_PUBLIC_RAZORPAY_KEY_ID \
             NEXT_PUBLIC_GOOGLE_MAPS_API_KEY; do
+
             if [ -z "${!var_name}" ]; then
-              echo "::warning::Repository variable ${var_name} is empty — client bundle will bake an empty value."
+              echo "::warning::${var_name} is not configured."
             fi
           done
-        env:
-          NEXT_PUBLIC_BASE_URL: ${{ vars.NEXT_PUBLIC_BASE_URL }}
-          NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY: ${{ vars.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY }}
-          NEXT_PUBLIC_RAZORPAY_KEY_ID: ${{ vars.NEXT_PUBLIC_RAZORPAY_KEY_ID }}
-          NEXT_PUBLIC_GOOGLE_MAPS_API_KEY: ${{ vars.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY }}
 
-      # The expensive Next.js build runs here on GitHub's runner, NOT on CapRover/Linux server.
-      - name: Build Docker image (with GHA layer cache)
+      - name: Build Docker image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
           load: true
           push: false
+
           tags: |
-            ${{ env.IMAGE_URL }}
-            ${{ env.LATEST_URL }}
+            ${{ env.IMAGE_NAME }}:${{ steps.image_info.outputs.image_tag }}
+            ${{ env.IMAGE_NAME }}:latest
+
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
           build-args: |
             NEXT_PUBLIC_BASE_URL=${{ vars.NEXT_PUBLIC_BASE_URL }}
             NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY=${{ vars.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY }}
             NEXT_PUBLIC_RAZORPAY_KEY_ID=${{ vars.NEXT_PUBLIC_RAZORPAY_KEY_ID }}
             NEXT_PUBLIC_GOOGLE_MAPS_API_KEY=${{ vars.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY }}
 
-      # Verify entrypoint & standalone migrator dependencies before pushing to GHCR.
-      - name: Smoke test migrator dependencies in built image
+      - name: Smoke test Docker image
         run: |
-          docker run --rm "${IMAGE_URL}" node -e "
-            require('pg');
-            require('drizzle-orm/node-postgres');
-            require('drizzle-orm/node-postgres/migrator');
-            console.log('[smoke-test] Migrator dependencies resolved OK.');
-          "
+          docker run --rm \
+            "${IMAGE_NAME}:${IMAGE_TAG}" \
+            node -e "
+              require('pg');
+              require('drizzle-orm/node-postgres');
+              require('drizzle-orm/node-postgres/migrator');
 
-      - name: Push image tags to GHCR
+              console.log('Migrator dependencies verified.');
+            "
+        env:
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+          IMAGE_TAG: ${{ steps.image_info.outputs.image_tag }}
+
+      - name: Scan Docker image with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:${{ steps.image_info.outputs.image_tag }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push Docker images to GHCR
         run: |
-          docker push "${IMAGE_URL}"
-          docker push "${LATEST_URL}"
+          docker push "${IMAGE_NAME}:${IMAGE_TAG}"
+          docker push "${IMAGE_NAME}:latest"
+        env:
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+          IMAGE_TAG: ${{ steps.image_info.outputs.image_tag }}
 
-  # ─── Job 3: Deploy Image to CapRover (supports rollback via image_tag) ─────
+
+  # ==========================================
+  # JOB 3: DEPLOY TO DIGITALOCEAN
+  # ==========================================
+
   deploy:
-    name: Deploy to CapRover
-    needs: build-and-push
+    name: Deploy to DigitalOcean
+    needs:
+      - ci
+      - build-and-push
+
     if: >-
-      always() && (
-        (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.build-and-push.result == 'success') ||
-        (github.event_name == 'workflow_dispatch' && (inputs.image_tag != '' || needs.build-and-push.result == 'success'))
+      always() &&
+      (
+        github.event_name == 'push' ||
+        github.event_name == 'workflow_dispatch'
+      ) &&
+      (
+        (
+          inputs.image_tag != '' &&
+          needs.ci.result == 'skipped'
+        ) ||
+        (
+          inputs.image_tag == '' &&
+          needs.ci.result == 'success' &&
+          needs.build-and-push.result == 'success'
+        )
       )
+
     runs-on: ubuntu-latest
 
     steps:
-      - name: Resolve target image tag
+      - name: Resolve deployment image
         id: target
+        env:
+          MANUAL_TAG: ${{ inputs.image_tag }}
+          BUILT_TAG: ${{ needs.build-and-push.outputs.image_tag }}
         run: |
-          if [ -n "${ROLLBACK_TAG}" ]; then
-            if ! echo "${ROLLBACK_TAG}" | grep -Eq '^[a-zA-Z0-9._-]+$'; then
-              echo "ERROR: Invalid image_tag '${ROLLBACK_TAG}'."
+          if [ -n "$MANUAL_TAG" ]; then
+            if ! echo "$MANUAL_TAG" | grep -Eq '^[a-zA-Z0-9._-]+$'; then
+              echo "Invalid image tag."
               exit 1
             fi
-            IMAGE_NAME_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
-            TARGET_IMAGE="${REGISTRY}/${IMAGE_NAME_LOWER}:${ROLLBACK_TAG}"
-            TARGET_TAG="${ROLLBACK_TAG}"
-            echo "Deploying rollback/selected image: ${TARGET_IMAGE}"
+
+            IMAGE_TAG="$MANUAL_TAG"
           else
-            TARGET_IMAGE="${BUILT_IMAGE_URL}"
-            TARGET_TAG="${BUILT_IMAGE_TAG}"
-            echo "Deploying newly built image: ${TARGET_IMAGE}"
+            IMAGE_TAG="$BUILT_TAG"
           fi
-          echo "image_url=${TARGET_IMAGE}" >> "$GITHUB_OUTPUT"
-          echo "image_tag=${TARGET_TAG}" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$IMAGE_TAG" ]; then
+            echo "No image tag available."
+            exit 1
+          fi
+
+          echo "image_tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+
+          echo "Deploying image:"
+          echo "${IMAGE_NAME}:${IMAGE_TAG}"
         env:
-          ROLLBACK_TAG: ${{ inputs.image_tag }}
-          BUILT_IMAGE_URL: ${{ needs.build-and-push.outputs.image_url }}
-          BUILT_IMAGE_TAG: ${{ needs.build-and-push.outputs.image_tag }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
 
-      - name: Deploy image to CapRover
-        uses: caprover/deploy-from-github@v1.1.2
+      - name: Deploy application through SSH
+        uses: appleboy/ssh-action@v1.2.2
+        env:
+          IMAGE_TAG: ${{ steps.target.outputs.image_tag }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
         with:
-          server: ${{ secrets.CAPROVER_SERVER }}
-          app: ${{ secrets.APP_NAME }}
-          token: ${{ secrets.APP_TOKEN }}
-          image: ${{ steps.target.outputs.image_url }}
+          host: ${{ secrets.DO_HOST }}
+          username: ${{ secrets.DO_USERNAME }}
+          key: ${{ secrets.DO_SSH_PRIVATE_KEY }}
+          fingerprint: ${{ secrets.DO_HOST_FINGERPRINT }}
+          port: 22
+          envs: IMAGE_TAG,IMAGE_NAME,GHCR_USERNAME,GHCR_TOKEN
 
-      - name: Record deployment summary
+          script: |
+            set -eu
+
+            cd /opt/zulu-jewels
+
+            echo "Logging into GHCR..."
+
+            export DOCKER_CONFIG="$(mktemp -d)"
+            trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+
+            printf '%s' "$GHCR_TOKEN" | \
+              docker login ghcr.io \
+                -u "$GHCR_USERNAME" \
+                --password-stdin
+
+            TARGET_IMAGE="${IMAGE_NAME}:${IMAGE_TAG}"
+
+            echo "Pulling image: $TARGET_IMAGE"
+
+            APP_IMAGE="$TARGET_IMAGE" docker compose pull app
+
+            echo "Updating application container..."
+
+            APP_IMAGE="$TARGET_IMAGE" \
+              docker compose up -d --no-deps --pull never app
+
+            echo "Waiting for application health..."
+
+            MAX_ATTEMPTS=24
+
+            for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+
+              STATUS=$(docker inspect \
+                --format='{{.State.Health.Status}}' zulu-app 2>/dev/null || echo "unknown")
+
+              echo "Health check ${attempt}/${MAX_ATTEMPTS}: $STATUS"
+
+              if [ "$STATUS" = "healthy" ]; then
+                echo "Application deployment successful."
+                exit 0
+              fi
+
+              if [ "$STATUS" = "unhealthy" ]; then
+                echo "Application is unhealthy."
+                docker logs --tail 100 zulu-app
+                exit 1
+              fi
+
+              sleep 10
+            done
+
+            echo "Application health check timed out."
+            docker logs --tail 100 zulu-app
+            exit 1
+
+      - name: Deployment summary
+        if: success()
         run: |
           {
-            echo "### Deployed to CapRover"
-            echo "- **Image:** \`${{ steps.target.outputs.image_url }}\`"
-            echo "- **Tag:** \`${{ steps.target.outputs.image_tag }}\`"
-            echo "- **Trigger:** \`${{ github.event_name }}\`"
+            echo "### Zulu Jewels Deployment Successful"
+            echo ""
+            echo "- **Server:** DigitalOcean"
+            echo "- **Image:** \`${IMAGE_NAME}:${IMAGE_TAG}\`"
+            echo "- **Branch:** main"
+            echo "- **Trigger:** ${GITHUB_EVENT_NAME}"
           } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+          IMAGE_TAG: ${{ steps.target.outputs.image_tag }}
 
-  # ─── Job 4: Post-Deploy Health Check ───────────────────────────────────────
+
+  # ==========================================
+  # JOB 4: EXTERNAL HEALTH VERIFICATION
+  # ==========================================
+
   verify:
-    name: Verify Health Check
+    name: Verify Production Health
     needs: deploy
     if: success()
     runs-on: ubuntu-latest
 
     steps:
-      - name: Probe /api/maintenance/status
+      - name: Check production health endpoint
         env:
-          HEALTHCHECK_URL: ${{ vars.HEALTHCHECK_URL }}
+          HEALTHCHECK_URL: https://168.144.158.129/api/maintenance/status
+
         run: |
-          if [ -z "${HEALTHCHECK_URL}" ]; then
-            echo "::warning::Repository variable HEALTHCHECK_URL is not set. Skipping post-deploy health probe (set it to https://<your-domain>/api/maintenance/status)."
-            exit 0
-          fi
-
           MAX_ATTEMPTS=12
-          SLEEP_SECONDS=10
 
-          for attempt in $(seq 1 "${MAX_ATTEMPTS}"); do
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+
             BODY_FILE=$(mktemp)
-            HTTP_CODE=$(curl -sS -o "${BODY_FILE}" -w "%{http_code}" --max-time 15 "${HEALTHCHECK_URL}" || echo "000")
-            echo "[health] Attempt ${attempt}/${MAX_ATTEMPTS}: HTTP ${HTTP_CODE}"
 
-            if [ "${HTTP_CODE}" = "200" ]; then
+            HTTP_CODE=$(curl -sS \
+              -o "$BODY_FILE" \
+              -w "%{http_code}" \
+              --max-time 15 \
+              "$HEALTHCHECK_URL" || true)
+
+            echo "Attempt ${attempt}/${MAX_ATTEMPTS}: HTTP ${HTTP_CODE}"
+
+            if [ "$HTTP_CODE" = "200" ]; then
+
               if node -e "
                 const fs = require('fs');
-                const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
-                if (data.status === 'healthy' && data.database === 'connected') {
+                const data = JSON.parse(
+                  fs.readFileSync(process.argv[1], 'utf8')
+                );
+
+                if (
+                  data.status === 'healthy' &&
+                  data.database === 'connected'
+                ) {
+                  console.log('Production health verified.');
                   process.exit(0);
                 }
-                console.log('[health] Unexpected payload:', JSON.stringify(data));
+
+                console.error(data);
                 process.exit(1);
-              " "${BODY_FILE}"; then
-                echo "[health] Service is healthy and database is connected."
-                rm -f "${BODY_FILE}"
+              " "$BODY_FILE"; then
+
+                rm -f "$BODY_FILE"
                 exit 0
               fi
             fi
 
-            rm -f "${BODY_FILE}"
-            if [ "${attempt}" -lt "${MAX_ATTEMPTS}" ]; then
-              sleep "${SLEEP_SECONDS}"
-            fi
+            rm -f "$BODY_FILE"
+
+            sleep 10
           done
 
-          {
-            echo "### Health Check Failed"
-            echo "Endpoint \`${HEALTHCHECK_URL}\` did not return HTTP 200 with \`status: healthy\` and \`database: connected\` after ${MAX_ATTEMPTS} attempts."
-            echo ""
-            echo "**Rollback:** Go to **Actions → Build & Deploy Zulu-Jewels → Run workflow** and pass the previous working 7-char \`image_tag\`."
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Production health verification failed."
           exit 1
