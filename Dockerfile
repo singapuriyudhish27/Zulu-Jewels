@@ -44,41 +44,41 @@ RUN npm run build
 # Ensure standalone output contains pg, drizzle-orm, and their lockfile-pinned
 # transitive runtime dependencies required by scripts/migrate.js.
 RUN node -e "\
-const fs = require('fs'); \
-const path = require('path'); \
-const srcRoot = path.join('/app', 'node_modules'); \
-const dstRoot = path.join('/app', '.next', 'standalone', 'node_modules'); \
-const seen = new Set(); \
-function copyPkg(pkg) { \
+  const fs = require('fs'); \
+  const path = require('path'); \
+  const srcRoot = path.join('/app', 'node_modules'); \
+  const dstRoot = path.join('/app', '.next', 'standalone', 'node_modules'); \
+  const seen = new Set(); \
+  function copyPkg(pkg) { \
   if (seen.has(pkg)) return; \
   const pkgJsonPath = path.join(srcRoot, pkg, 'package.json'); \
   if (!fs.existsSync(pkgJsonPath)) return; \
   seen.add(pkg); \
   const dst = path.join(dstRoot, pkg); \
   if (!fs.existsSync(dst)) { \
-    fs.mkdirSync(path.dirname(dst), { recursive: true }); \
-    fs.cpSync(path.join(srcRoot, pkg), dst, { recursive: true }); \
+  fs.mkdirSync(path.dirname(dst), { recursive: true }); \
+  fs.cpSync(path.join(srcRoot, pkg), dst, { recursive: true }); \
   } \
   const meta = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')); \
   for (const dep of Object.keys(meta.dependencies || {})) copyPkg(dep); \
-} \
-copyPkg('pg'); \
-copyPkg('drizzle-orm'); \
-console.log('Copied/verified migrator deps:', seen.size); \
-" && node -e "\
-const fs = require('fs'); \
-const path = require('path'); \
-const dstRoot = '/app/.next/standalone/node_modules'; \
-for (const pkg of ['pg', 'drizzle-orm']) { \
-  if (!fs.existsSync(path.join(dstRoot, pkg, 'package.json'))) { \
-    throw new Error('Missing in standalone node_modules: ' + pkg); \
   } \
-} \
-if (!fs.existsSync(path.join(dstRoot, 'drizzle-orm/node-postgres/migrator.cjs'))) { \
+  copyPkg('pg'); \
+  copyPkg('drizzle-orm'); \
+  console.log('Copied/verified migrator deps:', seen.size); \
+  " && node -e "\
+  const fs = require('fs'); \
+  const path = require('path'); \
+  const dstRoot = '/app/.next/standalone/node_modules'; \
+  for (const pkg of ['pg', 'drizzle-orm']) { \
+  if (!fs.existsSync(path.join(dstRoot, pkg, 'package.json'))) { \
+  throw new Error('Missing in standalone node_modules: ' + pkg); \
+  } \
+  } \
+  if (!fs.existsSync(path.join(dstRoot, 'drizzle-orm/node-postgres/migrator.cjs'))) { \
   throw new Error('Missing drizzle-orm/node-postgres/migrator.cjs in standalone'); \
-} \
-console.log('Standalone migrator files verified OK.'); \
-"
+  } \
+  console.log('Standalone migrator files verified OK.'); \
+  "
 
 # ─── Stage 3: Runner ─────────────────────────────────────────────────────────
 FROM node:20-alpine AS runner
@@ -92,7 +92,7 @@ ENV NEXT_TELEMETRY_DISABLED=1
 
 # Create a non-root user for security
 RUN addgroup --system --gid 1001 nodejs \
- && adduser  --system --uid 1001 nextjs
+  && adduser  --system --uid 1001 nextjs
 
 # Copy only the files needed to run the server
 COPY --from=builder /app/public         ./public
@@ -109,12 +109,12 @@ COPY --from=builder --chown=nextjs:nodejs /app/docker-entrypoint.sh ./docker-ent
 
 # Guarantee LF line endings, ownership, and execute bit (safe for Windows checkouts)
 RUN sed -i 's/\r$//' /app/docker-entrypoint.sh \
- && chown nextjs:nodejs /app/docker-entrypoint.sh \
- && chmod 755 /app/docker-entrypoint.sh
+  && chown nextjs:nodejs /app/docker-entrypoint.sh \
+  && chmod 755 /app/docker-entrypoint.sh
 
 USER nextjs
 
-# CapRover will route external HTTPS to port 3000 inside the container
+# Next.js application port (exposed internally through Docker)
 EXPOSE 3000
 
 ENV PORT=3000
