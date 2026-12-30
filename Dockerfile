@@ -83,7 +83,7 @@ RUN node -e "\
 # ─── Stage 3: Runner ─────────────────────────────────────────────────────────
 FROM node:20-alpine AS runner
 
-RUN apk add --no-cache libc6-compat
+RUN apk upgrade --no-cache && apk add --no-cache libc6-compat
 
 WORKDIR /app
 
@@ -119,6 +119,11 @@ EXPOSE 3000
 
 ENV PORT=3000
 ENV HOSTNAME="0.0.0.0"
+
+# Container healthcheck used by Docker Compose / deploy job health wait loop.
+# Allows 60s start period for startup PostgreSQL migrations + Next.js boot.
+HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/maintenance/status').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
 # Run pending PostgreSQL migrations (with advisory lock) before starting Next.js.
 # Set SKIP_DB_MIGRATE=true to bypass migrations in an emergency.
