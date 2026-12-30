@@ -20,10 +20,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: zulu-jewels-production
-  cancel-in-progress: false
-
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ghcr.io/singapuriyudhish27/zulu-jewels
@@ -37,6 +33,9 @@ jobs:
   ci:
     name: CI Quality Gate
     if: github.event_name != 'workflow_dispatch' || inputs.image_tag == ''
+    concurrency:
+      group: ci-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
 
     steps:
@@ -58,7 +57,7 @@ jobs:
       - name: Check migration and config syntax
         run: |
           node --check scripts/migrate.js
-          node --check drizzle.config.js
+          node --input-type=module --check < drizzle.config.js
 
       - name: Validate Docker entrypoint
         run: |
@@ -200,7 +199,9 @@ jobs:
           IMAGE_TAG: ${{ steps.image_info.outputs.image_tag }}
 
       - name: Scan Docker image with Trivy
-        uses: aquasecurity/trivy-action@0.28.0
+        # Pinned to verified clean commit SHA (v0.35.0) following the March 2026
+        # aquasecurity/trivy-action tag compromise (tags 0.0.1–0.34.2 affected).
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
         with:
           image-ref: ${{ env.IMAGE_NAME }}:${{ steps.image_info.outputs.image_tag }}
           format: table
@@ -212,7 +213,7 @@ jobs:
       - name: Login to GHCR
         uses: docker/login-action@v3
         with:
-          registry: ghcr.io
+          registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
@@ -235,8 +236,17 @@ jobs:
       - ci
       - build-and-push
 
+    concurrency:
+      group: zulu-jewels-production
+      cancel-in-progress: false
+
+    permissions:
+      contents: read
+      packages: read
+
     if: >-
       always() &&
+      !cancelled() &&
       (
         github.event_name == 'push' ||
         github.event_name == 'workflow_dispatch'
@@ -265,7 +275,7 @@ jobs:
 
         run: |
           if [ -n "$MANUAL_TAG" ]; then
-            if ! echo "$MANUAL_TAG" | grep -Eq '^[a-zA-Z0-9._-]+$'; then
+            if ! printf '%s\n' "$MANUAL_TAG" | grep -Eq '^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}$'; then
               echo "Invalid image tag."
               exit 1
             fi
@@ -290,6 +300,7 @@ jobs:
         env:
           IMAGE_TAG: ${{ steps.target.outputs.image_tag }}
           IMAGE_NAME: ${{ env.IMAGE_NAME }}
+          REGISTRY: ${{ env.REGISTRY }}
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -299,7 +310,7 @@ jobs:
           key: ${{ secrets.DO_SSH_PRIVATE_KEY }}
           fingerprint: ${{ secrets.DO_HOST_FINGERPRINT }}
           port: 22
-          envs: IMAGE_TAG,IMAGE_NAME,GHCR_USERNAME,GHCR_TOKEN
+          envs: IMAGE_TAG,IMAGE_NAME,REGISTRY,GHCR_USERNAME,GHCR_TOKEN
 
           script: |
             set -eu
@@ -308,11 +319,17 @@ jobs:
 
             echo "Logging into GHCR..."
 
-            export DOCKER_CONFIG="$(mktemp -d)"
+            ORIG_DOCKER_CONFIG="${DOCKER_CONFIG:-$HOME/.docker}"
+            DOCKER_CONFIG="$(mktemp -d)"
+            export DOCKER_CONFIG
             trap 'rm -rf "$DOCKER_CONFIG"' EXIT
 
+            if [ -d "$ORIG_DOCKER_CONFIG/cli-plugins" ]; then
+              ln -s "$ORIG_DOCKER_CONFIG/cli-plugins" "$DOCKER_CONFIG/cli-plugins"
+            fi
+
             printf '%s' "$GHCR_TOKEN" | \
-              docker login ghcr.io \
+              docker login "$REGISTRY" \
                 -u "$GHCR_USERNAME" \
                 --password-stdin
 
@@ -364,7 +381,7 @@ jobs:
             echo ""
             echo "- **Server:** DigitalOcean"
             echo "- **Image:** \`${IMAGE_NAME}:${IMAGE_TAG}\`"
-            echo "- **Branch:** main"
+            echo "- **Branch:** \`${GITHUB_REF_NAME}\`"
             echo "- **Trigger:** ${GITHUB_EVENT_NAME}"
           } >> "$GITHUB_STEP_SUMMARY"
         env:
@@ -385,16 +402,29 @@ jobs:
     steps:
       - name: Check production health endpoint
         env:
-          HEALTHCHECK_URL: https://168.144.158.129/api/maintenance/status
+          HEALTHCHECK_URL: ${{ vars.HEALTHCHECK_URL }}
+          BASE_URL: ${{ vars.NEXT_PUBLIC_BASE_URL }}
 
         run: |
+          if [ -z "$HEALTHCHECK_URL" ] && [ -n "$BASE_URL" ]; then
+            HEALTHCHECK_URL="${BASE_URL%/}/api/maintenance/status"
+          fi
+
+          if [ -z "$HEALTHCHECK_URL" ]; then
+            echo "::error::Neither HEALTHCHECK_URL nor NEXT_PUBLIC_BASE_URL repository variable is configured."
+            exit 1
+          fi
+
+          BODY_FILE=""
+          trap 'if [ -n "$BODY_FILE" ]; then rm -f "$BODY_FILE"; fi' EXIT
+
           MAX_ATTEMPTS=12
 
           for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
 
             BODY_FILE=$(mktemp)
 
-            HTTP_CODE=$(curl -sS \
+            HTTP_CODE=$(curl -sS -L \
               -o "$BODY_FILE" \
               -w "%{http_code}" \
               --max-time 15 \
@@ -406,9 +436,13 @@ jobs:
 
               if node -e "
                 const fs = require('fs');
-                const data = JSON.parse(
-                  fs.readFileSync(process.argv[1], 'utf8')
-                );
+                let data;
+                try {
+                  data = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+                } catch (err) {
+                  console.error('Non-JSON health response:', err.message);
+                  process.exit(1);
+                }
 
                 if (
                   data.status === 'healthy' &&
@@ -422,12 +456,16 @@ jobs:
                 process.exit(1);
               " "$BODY_FILE"; then
 
-                rm -f "$BODY_FILE"
                 exit 0
               fi
+            elif [ "$attempt" -eq "$MAX_ATTEMPTS" ] && [ -s "$BODY_FILE" ]; then
+              echo "Last response body (truncated):"
+              head -c 500 "$BODY_FILE" || true
+              echo ""
             fi
 
             rm -f "$BODY_FILE"
+            BODY_FILE=""
 
             sleep 10
           done
