@@ -3,7 +3,7 @@ import { desc, eq, inArray } from "drizzle-orm";
 import { connectDB } from "@/lib/db";
 import { categories, products, productImages } from "@/db/schema";
 
-export const revalidate = 300; // 5 minutes cache
+export const dynamic = 'force-dynamic';
 
 export async function GET() {
     try {
