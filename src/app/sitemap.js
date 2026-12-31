@@ -2,6 +2,8 @@ import { eq } from 'drizzle-orm';
 import { connectDB } from '@/lib/db';
 import { categories, products } from '@/db/schema';
 
+export const dynamic = 'force-dynamic';
+
 export default async function sitemap() {
   const baseUrl = 'https://www.zulujewellers.com';
 
